@@ -125,6 +125,10 @@ struct FlashBwdParams {
 // RoPE: per position, 8 vec4s of cosines then 8 vec4s of sines for the 32
 // frequencies (dims d and d + 32 form a pair). A 16-byte dummy when RoPE is off.
 @group(0) @binding(18) var<storage, read> fc_rot_tab: array<vec4<f32>>;
+// With has_mask 2 (causal self-attention of a batch padded on the right): each
+// sequence's real length as f32, as the scalar kernels take it in their mask
+// binding. A 4-byte dummy otherwise.
+@group(0) @binding(5) var<storage, read> fc_lens: array<f32>;
 
 // Three f16 tiles (K and V tiles have 64 rows, the Q-side tile FC_BR), one f32
 // tile (FC_BR x 68), the lane exchange, the zero source for fresh
@@ -137,6 +141,13 @@ var<workgroup> fc_pm: array<f32, 128>;
 var<workgroup> fc_zs: array<f32, 256>;
 var<workgroup> fc_sl: array<f32, 64>;
 var<workgroup> fc_sd: array<f32, 64>;
+
+// Rows [0, fc_len(..)) of sequence b are real and the rest are padding, whose
+// output gradient the caller keeps at zero.
+fn fc_len(has_mask: u32, seq: u32, b: u32) -> u32 {
+    if (has_mask != 2u) { return seq; }
+    return min(u32(fc_lens[b]), seq);
+}
 
 fn fc_bad(v: vec4<f32>) -> bool {
     return any(!(abs(v) <= vec4<f32>(FC_F16_MAX)));
@@ -190,6 +201,7 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let i = qb * FC_BR + rl;         // its query
     let scale = p.scale;
     let rope = (p.rope & 1u) != 0u;
+    let len = fc_len(p.has_mask, p.seq_q, b);
 
     for (var z = li; z < 256u; z += 128u) { fc_zs[z] = 0.0; }
     var overflow = false;
@@ -230,7 +242,13 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
 
     let n_kv_all = (p.seq_k + 63u) / 64u;
     let n_kv_causal = min(n_kv_all, (qb * FC_BR + FC_BR - 1u + p.causal_offset) / 64u + 1u);
-    let n_kv = select(n_kv_all, n_kv_causal, p.causal == 1u);
+    let n_kv_mask = select(n_kv_all, n_kv_causal, p.causal == 1u);
+    // With lengths no real query sees a key past its sequence's end, and a
+    // block of padding rows reads no key. The tiles left out are the ones
+    // whose every score is masked for the real rows, so those rows keep
+    // their bits.
+    let n_kv_len = select(min(n_kv_mask, (len + 63u) / 64u), 0u, qb * FC_BR >= len);
+    let n_kv = select(n_kv_mask, n_kv_len, p.has_mask == 2u);
     for (var t = 0u; t < n_kv; t++) {
         let k0 = t * 64u;
         for (var e = 0u; e < FC_TE; e++) {
@@ -331,12 +349,15 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     for (var k = 0u; k < FC_LPR; k++) { l += fc_pm[gb + k]; }
     if (i < p.seq_q) {
         let ob = ((b * p.seq_q + i) * p.num_heads + h) * 64u;
+        // A padding row (lengths only) gets zeros, as in the scalar kernels.
+        let real = i < len;
         for (var e = 0u; e < FC_NC; e++) {
-            fc_out[ob + FC_LPR * e + q] = select(0.0, o_acc[e] / l, l > 0.0);
+            fc_out[ob + FC_LPR * e + q] = select(0.0, select(0.0, o_acc[e] / l, l > 0.0), real);
         }
         if (p.write_stats == 1u && q == 0u) {
             // A row that saw no visible key keeps 3.0e38, which makes its P zero in backward.
-            fc_stats[2u * ((b * p.num_heads + h) * p.seq_q + i) + 1u] = select(3.0e38, m_run + log(l), l > 0.0);
+            let lse = select(3.0e38, m_run + log(l), l > 0.0);
+            fc_stats[2u * ((b * p.num_heads + h) * p.seq_q + i) + 1u] = select(0.0, lse, real);
         }
     }
     // After the writes above, so the poison is the last write to that element.
@@ -372,6 +393,7 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     let scale = p.scale;
     let rope = (p.lse_saved & 2u) != 0u;
     let row_id = (b * p.num_heads + h) * p.seq_q + i;
+    let len = fc_len(p.has_mask, p.seq_q, b);
     let cq0 = j0 * 16u;        // the columns of this subgroup's dQ accumulators
     let cq1 = cq0 + 16u;
     let cq2 = cq0 + 32u;       //@64
@@ -455,7 +477,11 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
 
     let n_kv_all = (p.seq_k + 63u) / 64u;
     let n_kv_causal = min(n_kv_all, (qb * FC_BR + FC_BR - 1u + p.causal_offset) / 64u + 1u);
-    let n_kv = select(n_kv_all, n_kv_causal, p.causal == 1u);
+    let n_kv_mask = select(n_kv_all, n_kv_causal, p.causal == 1u);
+    // As in the forward: with lengths, no key past the sequence's end, and
+    // none for a block of padding rows (their dQ stays zero).
+    let n_kv_len = select(min(n_kv_mask, (len + 63u) / 64u), 0u, qb * FC_BR >= len);
+    let n_kv = select(n_kv_mask, n_kv_len, p.has_mask == 2u);
     for (var t = 0u; t < n_kv; t++) {
         let k0 = t * 64u;
         for (var e = 0u; e < FC_TE; e++) {
@@ -507,7 +533,8 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
             let c = FC_LPR * e + q;
             let kc = k0 + c;
             var pe = exp(fc_ss[rl * FC_SF + c] * scale - lse_r);
-            if (i >= p.seq_q || kc >= p.seq_k || (p.causal == 1u && kc > i + p.causal_offset)) { pe = 0.0; }
+            // A padding row (lengths only; len is seq_q otherwise) has a zero dQ.
+            if (i >= len || kc >= p.seq_k || (p.causal == 1u && kc > i + p.causal_offset)) { pe = 0.0; }
             pr[e] = pe;
         }
         workgroupBarrier();
@@ -609,6 +636,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     let kr = k0 + rl; // this lane's key
     let scale = p.scale;
     let rope = (p.lse_saved & 2u) != 0u;
+    let len = fc_len(p.has_mask, p.seq_q, b);
     let cq0 = j0 * 16u;
     let cq1 = cq0 + 16u;
     let cq2 = cq0 + 32u;       //@64
@@ -669,7 +697,12 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     var dv3 = coopLoadT<coop_mat16x16<f32, C>>(&fc_zs[0], 16u); //@64
 
     // Query tiles that can see this key block: from the one holding the first query that sees its first key when causal.
-    let n_qt = (p.seq_q + 63u) / 64u;
+    let n_qt_all = (p.seq_q + 63u) / 64u;
+    // With lengths, padding queries add nothing (their output gradient is
+    // zero), and a block of padding keys, which only padding queries see,
+    // gets a zero dK and dV.
+    let n_qt_len = select(min(n_qt_all, (len + 63u) / 64u), 0u, k0 >= len);
+    let n_qt = select(n_qt_all, n_qt_len, p.has_mask == 2u);
     let qt0 = select(0u, (k0 - min(k0, p.causal_offset)) / 64u, p.causal == 1u);
     for (var qt = qt0; qt < n_qt; qt++) {
         let q0 = qt * 64u;
@@ -734,7 +767,8 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
             let c = FC_LPR * e + q;
             let qc = q0 + c;
             var pe = exp(fc_ss[rl * FC_SF + c] * scale - fc_sl[c]);
-            if (qc >= p.seq_q || kr >= p.seq_k || (p.causal == 1u && kr > qc + p.causal_offset)) { pe = 0.0; }
+            // A padding query (lengths only; len is seq_q otherwise) adds nothing.
+            if (qc >= len || kr >= p.seq_k || (p.causal == 1u && kr > qc + p.causal_offset)) { pe = 0.0; }
             pr[e] = pe;
             fc_ta[rl * FC_SH + c] = f16(pe);
         }

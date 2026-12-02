@@ -422,14 +422,15 @@ impl ComputeEngine {
     /// The forward kernel; `stats` is the buffer for the saved
     /// log-sum-exp, or a dummy when `params` says not to write it. With
     /// `rope` the kernel rotates Q and K as it stages them (`params` carries
-    /// the matching bit).
+    /// the matching bit). `lens` holds the sequences' lengths when `params`
+    /// has `has_mask` 2, else a dummy.
     pub(super) fn flash_coop_forward(
         &self,
         ctx: &WgpuContext,
         shape: Shape,
         [q, k, v, out]: [&UnifiedTensor; 4],
         stats: &dyn Arg,
-        params: (&Params, Option<Rope<'_>>),
+        params: (&Params, Option<Rope<'_>>, &dyn Arg),
     ) {
         let Some((coop, flash)) = self
             .coop
@@ -453,6 +454,7 @@ impl ComputeEngine {
                 (2, v.buffer()),
                 (3, out.buffer()),
                 (4, params.0),
+                (5, params.2),
                 (6, stats),
                 (7, coop.overflows.buffer()),
                 (18, &table),
@@ -463,13 +465,13 @@ impl ComputeEngine {
 
     /// The dQ kernel; it also writes Delta into `stats`. With `rope` it
     /// rotates Q and K as it stages them and writes the gradient of the
-    /// un-rotated Q.
+    /// un-rotated Q. `lens` as for the forward kernel.
     pub(super) fn flash_coop_dq(
         &self,
         ctx: &WgpuContext,
         shape: Shape,
         [q, k, v, out, grad_out, grad_q]: [&UnifiedTensor; 6],
-        (stats, params, rope): (&dyn Arg, &Params, Option<Rope<'_>>),
+        (stats, params, rope, lens): (&dyn Arg, &Params, Option<Rope<'_>>, &dyn Arg),
     ) {
         let Some((coop, flash)) = self
             .coop
@@ -495,6 +497,7 @@ impl ComputeEngine {
                 (14, grad_out.buffer()),
                 (15, grad_q.buffer()),
                 (8, params),
+                (5, lens),
                 (10, stats),
                 (11, coop.overflows.buffer()),
                 (18, &table),
@@ -506,14 +509,15 @@ impl ComputeEngine {
     /// The dK/dV kernel; reads Delta from `stats`, so it runs after dQ.
     /// `grads` are the dK and dV buffers it writes, direct or per query head
     /// as `params` says. With `rope` it rotates Q and K as it stages them
-    /// and writes the gradient of the un-rotated K.
+    /// and writes the gradient of the un-rotated K. `lens` as for the
+    /// forward kernel.
     pub(super) fn flash_coop_dkdv(
         &self,
         ctx: &WgpuContext,
         shape: Shape,
         [q, k, v, grad_out]: [&UnifiedTensor; 4],
         grads: (&dyn Arg, &dyn Arg),
-        (stats, params, rope): (&dyn Arg, &Params, Option<Rope<'_>>),
+        (stats, params, rope, lens): (&dyn Arg, &Params, Option<Rope<'_>>, &dyn Arg),
     ) {
         let Some((coop, flash)) = self
             .coop
@@ -535,6 +539,7 @@ impl ComputeEngine {
                 (16, grads.0),
                 (17, grads.1),
                 (8, params),
+                (5, lens),
                 (10, stats),
                 (11, coop.overflows.buffer()),
                 (18, &table),

@@ -17,7 +17,9 @@ mod common;
 mod gpu_lock;
 
 use common::attention::{cpu_attention, cpu_attention_backward, cpu_attention_lse};
-use ferrotensor_backend::{AttentionOptions, ComputeEngine, RopeFreqs, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    AttentionOptions, ComputeEngine, RopeFreqs, SeqLengths, UnifiedTensor, WgpuContext,
+};
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
 
@@ -574,4 +576,122 @@ fn flash_rope_on_the_scalar_kernels_rotates_copies() {
     if g.engine.flash_coop_available() {
         g.engine.set_flash_coop(true);
     }
+}
+
+fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Lengths on the cooperative kernels: causal self-attention of a batch padded
+/// on the right, with the padding's output gradient at zero (as a packed
+/// batch's gather leaves it). The real rows keep the bits of the call without
+/// lengths (output, log-sum-exp, Delta, dQ, dK, dV), and the padding rows and
+/// the padding keys' dK and dV are zero, at 32 and 64 rows a workgroup, with
+/// one query head per KV head and with grouped heads.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn lengths_skip_the_padding_on_the_cooperative_kernels() {
+    let Some((_lock, g)) = flash_gpu("lengths_skip_the_padding_on_the_cooperative_kernels") else {
+        return;
+    };
+    // Ends inside a 64-key tile, at a tile edge, past two 64-row blocks, after
+    // one row, and the whole length.
+    let seq = 200usize;
+    let lens = [17u32, 64, 130, 1, 200];
+    let batch = lens.len();
+    let lengths = SeqLengths::new(&lens);
+    assert!(lengths.is_some());
+    for rows in [32u32, 64] {
+        g.engine.set_flash_rows(rows);
+        for (heads, kv_heads) in [(4usize, 2usize), (2, 2)] {
+            let seed = 900 + u64::from(rows) * 10 + heads as u64;
+            let q = rand_vec(batch * seq * heads * HEAD, seed);
+            let k = rand_vec(batch * seq * kv_heads * HEAD, seed + 1);
+            let v = rand_vec(batch * seq * kv_heads * HEAD, seed + 2);
+            let mut grad = rand_vec(batch * seq * heads * HEAD, seed + 3);
+            let row = heads * HEAD;
+            for (s, &l) in lens.iter().enumerate() {
+                grad[(s * seq + l as usize) * row..(s + 1) * seq * row].fill(0.0);
+            }
+            let run = |opts: AttentionOptions| {
+                let qt = upload(g, &q, &[batch, seq, heads, HEAD]);
+                let kt = upload(g, &k, &[batch, seq, kv_heads, HEAD]);
+                let vt = upload(g, &v, &[batch, seq, kv_heads, HEAD]);
+                let out = zeros(g, &[batch, seq, heads, HEAD]);
+                let stats = zeros(g, &[batch, heads, seq, 2]);
+                let runs = g.engine.flash_coop_runs();
+                g.engine.flash_attention_v2_with_stats(
+                    &g.ctx, &qt, &kt, &vt, &out, &stats, &opts, None,
+                );
+                let dq = zeros(g, &[batch, seq, heads, HEAD]);
+                let dk = zeros(g, &[batch, seq, kv_heads, HEAD]);
+                let dv = zeros(g, &[batch, seq, kv_heads, HEAD]);
+                let go = upload(g, &grad, &[batch, seq, heads, HEAD]);
+                g.engine.flash_attention_v2_backward_with_stats(
+                    &g.ctx, &qt, &kt, &vt, &out, &go, &dq, &dk, &dv, &stats, &opts, None,
+                );
+                assert_eq!(
+                    g.engine.flash_coop_runs(),
+                    (runs.0 + 1, runs.1 + 1),
+                    "{rows} rows, {heads}/{kv_heads} heads: routed to the cooperative kernels"
+                );
+                [
+                    read(g, &out),
+                    read(g, &dq),
+                    read(g, &dk),
+                    read(g, &dv),
+                    read(g, &stats),
+                ]
+            };
+            let causal = AttentionOptions {
+                causal: true,
+                ..AttentionOptions::default()
+            };
+            let full = run(causal);
+            let skip = run(AttentionOptions { lengths, ..causal });
+            let case = format!("{rows} rows, {heads}/{kv_heads} heads");
+            let widths = [heads, heads, kv_heads, kv_heads];
+            for (n, name) in ["out", "dq", "dk", "dv"].iter().enumerate() {
+                let w = widths[n] * HEAD;
+                for (s, &l) in lens.iter().enumerate() {
+                    let end = s * seq + l as usize;
+                    let (real, pad) = (s * seq * w..end * w, end * w..(s + 1) * seq * w);
+                    assert_eq!(
+                        bits(&full[n][real.clone()]),
+                        bits(&skip[n][real]),
+                        "{name}, {case}, sequence {s}: real rows"
+                    );
+                    assert!(
+                        skip[n][pad.clone()].iter().all(|&x| x == 0.0),
+                        "{name}, {case}, sequence {s}: padding rows are zero"
+                    );
+                    if n > 0 {
+                        assert!(
+                            full[n][pad].iter().all(|&x| x == 0.0),
+                            "{name}, {case}, sequence {s}: zero there without lengths too"
+                        );
+                    }
+                }
+            }
+            // Stats [batch, heads, seq, (Delta, LSE)]: the real rows' bits, a
+            // zero log-sum-exp for the padding.
+            for (s, &l) in lens.iter().enumerate() {
+                for h in 0..heads {
+                    for i in 0..seq {
+                        let at = 2 * ((s * heads + h) * seq + i);
+                        if i < l as usize {
+                            assert_eq!(
+                                bits(&full[4][at..at + 2]),
+                                bits(&skip[4][at..at + 2]),
+                                "Delta and LSE, {case}, sequence {s}, head {h}, row {i}"
+                            );
+                        } else {
+                            assert_eq!(skip[4][at + 1], 0.0, "LSE, {case}, sequence {s}, row {i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g.engine.set_flash_rows(0);
 }

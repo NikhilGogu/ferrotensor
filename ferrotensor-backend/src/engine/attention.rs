@@ -554,12 +554,7 @@ impl ComputeEngine {
         {
             return;
         }
-        // Only the scalar kernels take the lengths.
-        let lengths = if self.flash_coop_routes(dims.shape(), opts, mask.is_some()) {
-            None
-        } else {
-            dims.lengths(opts, mask.is_some())
-        };
+        let lengths = dims.lengths(opts, mask.is_some());
         let params = dims.params(
             ctx,
             opts,
@@ -608,7 +603,8 @@ impl ComputeEngine {
         };
         let shape = dims.shape();
         if self.flash_coop_routes(shape, opts, mask.is_some()) {
-            self.flash_coop_forward(ctx, shape, [q, k, v, out], stats_buf, (&params, rope));
+            let lens = (&params, rope, mask_buf);
+            self.flash_coop_forward(ctx, shape, [q, k, v, out], stats_buf, lens);
             return;
         }
         self.run(
@@ -871,12 +867,7 @@ impl ComputeEngine {
         // partial that flash_group_sum adds up; with one query head per KV
         // head they go straight to the gradients.
         let group = dims.heads / dims.kv_heads;
-        // Only the scalar kernels take the lengths.
-        let lengths = if coop {
-            None
-        } else {
-            dims.lengths(opts, mask.is_some())
-        };
+        let lengths = dims.lengths(opts, mask.is_some());
         let params = dims.params_bwd(
             ctx,
             opts,
@@ -923,7 +914,7 @@ impl ComputeEngine {
                 ctx,
                 shape,
                 [q, k, v, out, grad_out, grad_q],
-                (stats, &params, rope),
+                (stats, &params, rope, mask_buf),
             );
         } else {
             self.run(
@@ -953,7 +944,7 @@ impl ComputeEngine {
                     shape,
                     [q, k, v, grad_out],
                     grads,
-                    (stats, &params, rope),
+                    (stats, &params, rope, mask_buf),
                 );
                 return;
             }
