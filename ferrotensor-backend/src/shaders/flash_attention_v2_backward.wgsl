@@ -44,7 +44,7 @@ struct FlashBwdParams {
     dropout_prob: f32,
     seed: u32,
     causal: u32,
-    has_mask: u32,
+    has_mask: u32,       // 1: an additive mask; 2: the sequences' lengths (see fab2_len)
     causal_offset: u32,
     mask_stride_b: u32,
     mask_stride_h: u32,
@@ -65,6 +65,15 @@ struct FlashBwdParams {
 // The per-query-head dK and dV partials flash_group_sum adds up; only that entry binds them.
 @group(0) @binding(11) var<storage, read> fab2_dkp: array<f32>;
 @group(0) @binding(12) var<storage, read> fab2_dvp: array<f32>;
+
+// Rows [0, fab2_len(b)) of sequence b are real and the rest are padding,
+// whose output gradient the caller keeps at zero. With has_mask 2 the mask
+// binding holds each sequence's real length (as f32) in place of a mask.
+fn fab2_len(b: u32) -> u32 {
+    let seq = fab2_params.seq_q;
+    if (fab2_params.has_mask != 2u) { return seq; }
+    return min(u32(fab2_mask[b]), seq);
+}
 
 const FAB_MASKED: f32 = -1.0e30;
 const FAB_ROWS: u32 = 16u;
@@ -151,7 +160,7 @@ fn fab2_visible(qi: u32, kj: u32) -> bool {
 
 fn fab2_mask_at(b: u32, h: u32, qi: u32, kj: u32) -> f32 {
     let p = fab2_params;
-    if (p.has_mask == 0u) { return 0.0; }
+    if (p.has_mask != 1u) { return 0.0; }
     return fab2_mask[b * p.mask_stride_b + h * p.mask_stride_h + qi * p.mask_stride_q + kj * p.mask_stride_k];
 }
 
@@ -233,6 +242,20 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
     let qi = q0 + row;
     let valid = qi < p.seq_q;
     let q_off = fab2_q_off(b, qi, h);
+    // A tile of padding rows has a zero dQ and reads no key.
+    let len = fab2_len(b);
+    if (q0 >= len) {
+        if (valid) {
+            for (var i = 0u; i < n_sl; i++) {
+                let d = (lane + i * FAB_TPR) * 4u;
+                fab2_dq[q_off + d] = 0.0;
+                if (d + 1u < p.head_dim) { fab2_dq[q_off + d + 1u] = 0.0; }
+                if (d + 2u < p.head_dim) { fab2_dq[q_off + d + 2u] = 0.0; }
+                if (d + 3u < p.head_dim) { fab2_dq[q_off + d + 3u] = 0.0; }
+            }
+        }
+        return;
+    }
 
     var q_reg: array<vec4<f32>, 4>;
     var do_reg: array<vec4<f32>, 4>;
@@ -255,6 +278,8 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
     let delta = fab2_row_sum(0u, row_first).x;
     workgroupBarrier();
     let range = fab2_key_range(q0, min(q0 + FAB_ROWS, p.seq_q) - 1u);
+    // No real query sees a key past the length.
+    let k_stop = select(range.y, min(range.y, len), len < p.seq_q);
 
     // A fully masked row has no probability mass; make every P_ij zero.
     var lse = 3.0e38;
@@ -264,7 +289,7 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
         // Sweep 1: log-sum-exp of this row's scores.
         var m = FAB_MASKED;
         var l = 0.0;
-        for (var k0 = range.x; k0 < range.y; k0 += FAB_TILE) {
+        for (var k0 = range.x; k0 < k_stop; k0 += FAB_TILE) {
             fab2_load_kv(lid, FAB_THREADS, b, kvh, k0, d4);
             workgroupBarrier();
             if (valid) {
@@ -295,7 +320,7 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
     }
 
     // Sweep 2: dQ.
-    for (var k0 = range.x; k0 < range.y; k0 += FAB_TILE) {
+    for (var k0 = range.x; k0 < k_stop; k0 += FAB_TILE) {
         fab2_load_kv(lid, FAB_THREADS, b, kvh, k0, d4);
         workgroupBarrier();
         if (valid) {
@@ -336,7 +361,8 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
         if (lane == 0u) { fab2_stats[fab2_row(b, h, qi)] = vec2<f32>(delta, lse); }
         for (var i = 0u; i < n_sl; i++) {
             let d = (lane + i * FAB_TPR) * 4u;
-            let v = dq_acc[i];
+            // A padding row of the tile that holds the sequence's end: zero, like the rows past it.
+            let v = select(vec4<f32>(0.0), dq_acc[i], qi < len);
             fab2_dq[q_off + d] = v.x;
             if (d + 1u < p.head_dim) { fab2_dq[q_off + d + 1u] = v.y; }
             if (d + 2u < p.head_dim) { fab2_dq[q_off + d + 2u] = v.z; }
@@ -366,6 +392,23 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
     var out_off = kv_off;
     if (p.dkv_direct == 0u) { out_off = ((b * p.seq_k + kj) * p.num_heads + h) * p.head_dim; }
     let k1 = min(k0 + FAB_ROWS, p.seq_k) - 1u;
+    // Only padding queries see a padding key, and their output gradient is
+    // zero, so its dK and dV are zero.
+    // (Lengths come only with as many keys as queries.)
+    let len = fab2_len(b);
+    if (len < p.seq_q && k0 >= len) {
+        if (valid) {
+            for (var i = 0u; i < n_sl; i++) {
+                let d = (lane + i * FAB_TPR) * 4u;
+                fab2_dk[out_off + d] = 0.0;
+                fab2_dv[out_off + d] = 0.0;
+                if (d + 1u < p.head_dim) { fab2_dk[out_off + d + 1u] = 0.0; fab2_dv[out_off + d + 1u] = 0.0; }
+                if (d + 2u < p.head_dim) { fab2_dk[out_off + d + 2u] = 0.0; fab2_dv[out_off + d + 2u] = 0.0; }
+                if (d + 3u < p.head_dim) { fab2_dk[out_off + d + 3u] = 0.0; fab2_dv[out_off + d + 3u] = 0.0; }
+            }
+        }
+        return;
+    }
 
     var k_reg: array<vec4<f32>, 4>;
     var v_reg: array<vec4<f32>, 4>;
@@ -399,6 +442,8 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
         }
     }
 
+    // Padding queries add nothing to dK and dV.
+    if (len < p.seq_q) { q_end = min(q_end, len); }
     for (var qt = q_begin; qt < q_end; qt += FAB_TILE) {
         // Stage Q (fab2_t0) and dO (fab2_t1) rows [qt, qt + FAB_TILE).
         for (var i = lid; i < FAB_TILE * d4; i += FAB_THREADS) {
@@ -434,7 +479,8 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
         if (valid) {
             for (var j = 0u; j < FAB_TILE; j++) {
                 let qi = qt + j;
-                if (!fab2_visible(qi, kj)) { continue; }
+                // A padding query adds nothing (its statistics may be stale).
+                if (qi >= len || !fab2_visible(qi, kj)) { continue; }
                 let sums = fab2_row_sum(j, row_first);
                 let s = sums.x + fab2_mask_at(b, h, qi, kj);
                 if (s <= FAB_MASKED) { continue; }

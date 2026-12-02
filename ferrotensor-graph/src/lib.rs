@@ -5,7 +5,9 @@
 
 use crate::family::Act;
 use ferrotensor_autograd::{adapters_enabled, Tensor};
-use ferrotensor_backend::{ComputeEngine, DType, Epilogue, RopeFreqs, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    ComputeEngine, DType, Epilogue, RopeFreqs, SeqLengths, UnifiedTensor, WgpuContext,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -698,14 +700,12 @@ impl Attention {
             Some(seed) => (self.dropout_prob, seed),
             None => (0.0, 0),
         };
-        let out = Tensor::flash_attention_windowed(
+        let out = Tensor::flash_attention_lengths(
             &q_4d,
             &k_4d,
             &v_4d,
-            None,
-            (true, self.window.unwrap_or(0)),
-            dropout_prob,
-            seed,
+            (self.window.unwrap_or(0), dropout_prob, seed),
+            SeqLengths::of_rows(rows, batch, seq),
             engine,
         );
         let out = Tensor::reshape(&out, &[batch * seq, self.n_heads * self.head_dim]);

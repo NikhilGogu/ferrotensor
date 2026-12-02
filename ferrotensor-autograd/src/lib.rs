@@ -15,7 +15,7 @@
 
 use ferrotensor_backend::{
     AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, FlatLayout, LayerNormError,
-    RopeFreqs, UnifiedTensor, WgpuContext,
+    RopeFreqs, SeqLengths, UnifiedTensor, WgpuContext,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -2087,9 +2087,6 @@ impl Tensor {
         seed: u64,
         engine: &ComputeEngine,
     ) -> Tensor {
-        // Output shape same as Query
-        let out_data = UnifiedTensor::empty(&q.ctx, &q.data.shape);
-        let mask_data = mask.map(|m| &*m.data);
         let opts = AttentionOptions {
             causal,
             window,
@@ -2097,6 +2094,45 @@ impl Tensor {
             seed,
             ..Default::default()
         };
+        Self::flash_attention_opts(q, k, v, mask, opts, engine)
+    }
+
+    /// Causal [`flash_attention_windowed`](Self::flash_attention_windowed)
+    /// with no mask over a batch padded on the right whose sequences have
+    /// the real `lengths`: the scalar kernels skip the padding (see
+    /// [`AttentionOptions::lengths`]). The padding's rows of the result are
+    /// zero there and its output gradient must be zero, as after the gather
+    /// of a packed batch; `None` attends over every row.
+    pub fn flash_attention_lengths(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        (window, dropout_prob, seed): (u32, f32, u64),
+        lengths: Option<SeqLengths>,
+        engine: &ComputeEngine,
+    ) -> Tensor {
+        let opts = AttentionOptions {
+            causal: true,
+            window,
+            dropout_prob,
+            seed,
+            lengths,
+            ..Default::default()
+        };
+        Self::flash_attention_opts(q, k, v, None, opts, engine)
+    }
+
+    fn flash_attention_opts(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        mask: Option<&Tensor>,
+        opts: AttentionOptions,
+        engine: &ComputeEngine,
+    ) -> Tensor {
+        // Output shape same as Query
+        let out_data = UnifiedTensor::empty(&q.ctx, &q.data.shape);
+        let mask_data = mask.map(|m| &*m.data);
 
         // Backward reads the output and each query row's log-sum-exp
         // instead of running the forward again. Without a graph to record
@@ -2121,10 +2157,11 @@ impl Tensor {
             k: k.clone(),
             v: v.clone(),
             mask: mask.cloned(),
-            causal,
-            window,
-            dropout_prob,
-            seed,
+            causal: opts.causal,
+            window: opts.window,
+            dropout_prob: opts.dropout_prob,
+            seed: opts.seed,
+            lengths: opts.lengths,
             out: out_data.clone(),
             stats,
         });
@@ -2151,6 +2188,9 @@ pub struct FlashAttentionNode {
     pub dropout_prob: f32,
     /// Dropout RNG seed.
     pub seed: u64,
+    /// The real length of each sequence of a batch padded on the right
+    /// (see [`AttentionOptions::lengths`]).
+    pub lengths: Option<SeqLengths>,
     /// The forward output, shared with the tensor this node created.
     pub out: UnifiedTensor,
     /// Per query row `[scratch, log-sum-exp]` from the forward pass (see
@@ -2181,6 +2221,7 @@ impl AutogradNode for FlashAttentionNode {
             window: self.window,
             dropout_prob: self.dropout_prob,
             seed: self.seed,
+            lengths: self.lengths,
             ..Default::default()
         };
         let (q, k, v) = (&self.q.data, &self.k.data, &self.v.data);

@@ -26,7 +26,8 @@
 use super::{adapters_enabled, AutogradNode, Tensor, GRAD_ENABLED};
 use ferrotensor_backend::{
     AttentionOptions, ComputeEngine, DType, FusedA, FusedOut, FusedSpec, LoraGrad, LoraMirror,
-    LoraProj, RopeFreqs, UnifiedTensor, WgpuContext, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK,
+    LoraProj, RopeFreqs, SeqLengths, UnifiedTensor, WgpuContext, LORA_GROUP_MAX,
+    LORA_GROUP_MAX_RANK,
 };
 use std::cell::Cell;
 use std::sync::Arc;
@@ -559,6 +560,9 @@ struct RowMap {
     index: UnifiedTensor,
     /// Distinct ids in `index`.
     slots: usize,
+    /// Each sequence's real length, so the attention kernels can skip the
+    /// padding; `None` when the real rows are not every sequence's first.
+    lengths: Option<SeqLengths>,
 }
 
 impl RowMap {
@@ -573,6 +577,7 @@ impl RowMap {
             ids: upload(rows),
             index: upload(&index),
             slots,
+            lengths: None,
         }
     }
 
@@ -651,7 +656,10 @@ impl FusedAttentionNode {
             &self.view4(grad, heads),
             [&views[0], &views[1], &views[2]],
             &self.stats,
-            &self.geom.options(),
+            &AttentionOptions {
+                lengths: self.rows.as_ref().and_then(|m| m.lengths),
+                ..self.geom.options()
+            },
             (self.geom.theta, self.geom.pos, self.geom.inv_freq.as_ref()),
         );
         [dq, dk, dv]
@@ -804,7 +812,8 @@ impl Tensor {
         if real != rows.len() || !ascending || !inside {
             return None;
         }
-        let map = RowMap::new(&x.ctx, rows, padded);
+        let mut map = RowMap::new(&x.ctx, rows, padded);
+        map.lengths = SeqLengths::of_rows(rows, batch, seq);
         Some(Self::fused_attention_on(
             x,
             proj,
@@ -869,7 +878,10 @@ impl Tensor {
             &view(&v, geom.n_kv_heads),
             &view(&out, geom.n_heads),
             record.then_some(&stats),
-            &geom.options(),
+            &AttentionOptions {
+                lengths: rows.as_ref().and_then(|m| m.lengths),
+                ..geom.options()
+            },
             (geom.theta, geom.pos, geom.inv_freq.as_ref()),
         );
         let result = match &rows {

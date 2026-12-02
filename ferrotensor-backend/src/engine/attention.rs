@@ -2,7 +2,9 @@
 
 use super::decode_split::DecodeShape;
 use super::flash_coop::{Rope, Shape};
-use super::{dummy_storage, grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
+use super::{
+    dummy_storage, grid, groups64, storage_with, uniform, Arg, ComputeEngine, Params, Scratch,
+};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::Arc;
 
@@ -552,11 +554,26 @@ impl ComputeEngine {
         {
             return;
         }
-        let params = dims.params(ctx, opts, mask, (stats.is_some(), rope.is_some()));
+        // Only the scalar kernels take the lengths.
+        let lengths = if self.flash_coop_routes(dims.shape(), opts, mask.is_some()) {
+            None
+        } else {
+            dims.lengths(opts, mask.is_some())
+        };
+        let params = dims.params(
+            ctx,
+            opts,
+            mask,
+            (stats.is_some(), rope.is_some(), lengths.is_some()),
+        );
         let dummy;
-        let mask_buf: &dyn Arg = match mask {
-            Some(m) => m.buffer(),
-            None => {
+        let mask_buf: &dyn Arg = match (mask, &lengths) {
+            (Some(m), _) => m.buffer(),
+            (None, Some(l)) => {
+                dummy = storage_with(ctx, "Attention Lengths", bytemuck::cast_slice(l));
+                &dummy
+            }
+            (None, None) => {
                 dummy = dummy_storage(ctx);
                 &dummy
             }
@@ -854,16 +871,31 @@ impl ComputeEngine {
         // partial that flash_group_sum adds up; with one query head per KV
         // head they go straight to the gradients.
         let group = dims.heads / dims.kv_heads;
+        // Only the scalar kernels take the lengths.
+        let lengths = if coop {
+            None
+        } else {
+            dims.lengths(opts, mask.is_some())
+        };
         let params = dims.params_bwd(
             ctx,
             opts,
             mask,
-            (saved.is_some(), group == 1, rope.is_some()),
+            (
+                saved.is_some(),
+                group == 1,
+                rope.is_some(),
+                lengths.is_some(),
+            ),
         );
         let dummy;
-        let mask_buf: &dyn Arg = match mask {
-            Some(m) => m.buffer(),
-            None => {
+        let mask_buf: &dyn Arg = match (mask, &lengths) {
+            (Some(m), _) => m.buffer(),
+            (None, Some(l)) => {
+                dummy = storage_with(ctx, "Attention Lengths", bytemuck::cast_slice(l));
+                &dummy
+            }
+            (None, None) => {
                 dummy = dummy_storage(ctx);
                 &dummy
             }
@@ -1072,9 +1104,10 @@ impl AttentionDims {
         ctx: &WgpuContext,
         opts: &AttentionOptions,
         mask: Option<&UnifiedTensor>,
-        (write_stats, rope): (bool, bool),
+        (write_stats, rope, lengths): (bool, bool, bool),
     ) -> Params {
         let (has_mask, s) = mask_strides(mask);
+        let has_mask = if lengths { 2 } else { has_mask };
         let params: [u32; 20] = [
             self.batch,
             self.heads,
@@ -1100,15 +1133,29 @@ impl AttentionDims {
         uniform(ctx, bytemuck::cast_slice(&params))
     }
 
+    /// The sequences' real lengths, as f32, for the mask binding of the
+    /// scalar kernels (`has_mask` 2), when `opts.lengths` applies to this call.
+    fn lengths(&self, opts: &AttentionOptions, mask: bool) -> Option<Vec<f32>> {
+        let l = opts.lengths?;
+        let applies = !mask
+            && opts.causal
+            && opts.causal_offset == 0
+            && opts.window == 0
+            && self.seq_q == self.seq_k
+            && l.get().len() == self.batch as usize;
+        applies.then(|| l.get().iter().map(|&n| n as f32).collect())
+    }
+
     /// Uniform for the backward kernels (`FlashBwdParams`).
     fn params_bwd(
         &self,
         ctx: &WgpuContext,
         opts: &AttentionOptions,
         mask: Option<&UnifiedTensor>,
-        (lse_saved, dkv_direct, rope): (bool, bool, bool),
+        (lse_saved, dkv_direct, rope, lengths): (bool, bool, bool, bool),
     ) -> Params {
         let (has_mask, s) = mask_strides(mask);
+        let has_mask = if lengths { 2 } else { has_mask };
         let params: [u32; 20] = [
             self.batch,
             self.heads,
@@ -1155,6 +1202,65 @@ pub struct AttentionOptions {
     pub dropout_prob: f32,
     /// Seed for the dropout pattern (all 64 bits are used).
     pub seed: u64,
+    /// The real length of each sequence of a batch padded on the right. The
+    /// scalar kernels then skip the padding: the output, the log-sum-exp
+    /// and the query gradient of a row at or past its sequence's length are
+    /// zero, and so are the key and value gradients of a key at or past it.
+    /// The real rows get the bits of the call without lengths when the
+    /// padding's output gradient is zero, as in a packed batch. Used only
+    /// with `causal`, no offset, no window, no mask, as many queries as keys
+    /// and one length per sequence; otherwise ignored. The
+    /// cooperative-matrix kernels compute the padding as before.
+    pub lengths: Option<SeqLengths>,
+}
+
+/// The real lengths of up to [`SeqLengths::MAX`] sequences, for
+/// [`AttentionOptions::lengths`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqLengths {
+    lens: [u32; SeqLengths::MAX],
+    count: usize,
+}
+
+impl SeqLengths {
+    /// The most sequences one call can name.
+    pub const MAX: usize = 64;
+
+    /// The lengths `lens`, one per sequence; `None` for more than
+    /// [`MAX`](Self::MAX).
+    pub fn new(lens: &[u32]) -> Option<Self> {
+        let mut all = [0; Self::MAX];
+        all.get_mut(..lens.len())?.copy_from_slice(lens);
+        Some(Self {
+            lens: all,
+            count: lens.len(),
+        })
+    }
+
+    /// One length per sequence.
+    pub fn get(&self) -> &[u32] {
+        &self.lens[..self.count]
+    }
+
+    /// The lengths of `batch` sequences of `seq` rows padded on the right,
+    /// from the ascending flat indices `rows` (`sequence * seq + position`)
+    /// of their real rows. `None` when a sequence's real rows are not its
+    /// first ones, a row is outside the batch, or there are more than
+    /// [`MAX`](Self::MAX) sequences.
+    pub fn of_rows(rows: &[u32], batch: usize, seq: usize) -> Option<Self> {
+        if seq == 0 || batch > Self::MAX {
+            return None;
+        }
+        let mut lens = [0u32; Self::MAX];
+        for &row in rows {
+            let (s, t) = (row as usize / seq, row as usize % seq);
+            if s >= batch || t != lens[s] as usize {
+                return None;
+            }
+            lens[s] += 1;
+        }
+        Self::new(&lens[..batch])
+    }
 }
 
 /// Broadcast strides `[b, h, q, k]` for an additive attention mask of shape
@@ -1181,4 +1287,23 @@ fn mask_strides(mask: Option<&UnifiedTensor>) -> (u32, [u32; 4]) {
             s(dim_k, 1),
         ],
     )
+}
+
+#[cfg(test)]
+mod seq_lengths_tests {
+    use super::SeqLengths;
+
+    #[test]
+    fn lengths_come_from_the_real_rows_of_a_right_padded_batch() {
+        let of =
+            |rows: &[u32], batch| SeqLengths::of_rows(rows, batch, 4).map(|l| l.get().to_vec());
+        assert_eq!(of(&[0, 1, 4, 5, 6, 7, 8], 3), Some(vec![2, 4, 1]));
+        assert_eq!(of(&[], 2), Some(vec![0, 0]));
+        // A gap, a row that is not first, a row past the batch, too many sequences.
+        assert_eq!(of(&[0, 2], 1), None);
+        assert_eq!(of(&[1], 1), None);
+        assert_eq!(of(&[0, 4], 1), None);
+        assert_eq!(SeqLengths::of_rows(&[0], 65, 4), None);
+        assert_eq!(SeqLengths::new(&[1; 65]), None);
+    }
 }

@@ -18,7 +18,7 @@ mod gpu_lock;
 use common::attention::{causal_rule, cpu_attention, cpu_attention_backward, cpu_attention_lse};
 use ferrotensor_backend::{
     q4, q8, AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, MatmulPath,
-    MemoryCategory, SkinnyTile, SmallMTile, UnifiedTensor, WgpuContext, COOP_MIN_ROWS,
+    MemoryCategory, SeqLengths, SkinnyTile, SmallMTile, UnifiedTensor, WgpuContext, COOP_MIN_ROWS,
     MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
 use gpu_lock::GpuLock;
@@ -2062,6 +2062,86 @@ fn rope_into_a_new_buffer_matches_in_place_and_keeps_the_input() {
 // ---------------------------------------------------------------------------
 // Attention
 // ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn flash_attention_with_lengths_skips_the_padding_and_keeps_the_real_rows_bit_for_bit() {
+    let (_lock, g) = gpu();
+    // Sequence ends inside a tile, at a tile edge (40 is the whole length) and after one row.
+    let seq = 40usize;
+    let lens = [17u32, 40, 1];
+    let batch = lens.len();
+    let lengths = SeqLengths::new(&lens);
+    for (heads, kv_heads, head_dim) in [(4usize, 2usize, 64usize), (2, 2, 40)] {
+        let seed = (heads * 100 + head_dim) as u64;
+        let q = rand_vec(batch * seq * heads * head_dim, seed);
+        let k = rand_vec(batch * seq * kv_heads * head_dim, seed + 1);
+        let v = rand_vec(batch * seq * kv_heads * head_dim, seed + 2);
+        // A packed batch's gather leaves the padding's output gradient at zero.
+        let mut grad = rand_vec(batch * seq * heads * head_dim, seed + 3);
+        let row = heads * head_dim;
+        for (s, &l) in lens.iter().enumerate() {
+            grad[(s * seq + l as usize) * row..(s + 1) * seq * row].fill(0.0);
+        }
+        let run = |opts: AttentionOptions| {
+            let qt = upload(&q, &[batch, seq, heads, head_dim]);
+            let kt = upload(&k, &[batch, seq, kv_heads, head_dim]);
+            let vt = upload(&v, &[batch, seq, kv_heads, head_dim]);
+            let out = UnifiedTensor::empty(&g.ctx, &[batch, seq, heads, head_dim]);
+            let stats = UnifiedTensor::empty(&g.ctx, &[batch, heads, seq, 2]);
+            g.engine
+                .flash_attention_v2_with_stats(&g.ctx, &qt, &kt, &vt, &out, &stats, &opts, None);
+            let dq = UnifiedTensor::empty(&g.ctx, &[batch, seq, heads, head_dim]);
+            let dk = UnifiedTensor::empty(&g.ctx, &[batch, seq, kv_heads, head_dim]);
+            let dv = UnifiedTensor::empty(&g.ctx, &[batch, seq, kv_heads, head_dim]);
+            let go = upload(&grad, &[batch, seq, heads, head_dim]);
+            g.engine.flash_attention_v2_backward_with_stats(
+                &g.ctx, &qt, &kt, &vt, &out, &go, &dq, &dk, &dv, &stats, &opts, None,
+            );
+            [read(&out), read(&dq), read(&dk), read(&dv)]
+        };
+        let causal = AttentionOptions {
+            causal: true,
+            ..AttentionOptions::default()
+        };
+        let full = run(causal);
+        let skip = run(AttentionOptions { lengths, ..causal });
+        let widths = [heads, heads, kv_heads, kv_heads];
+        for (n, name) in ["out", "dq", "dk", "dv"].iter().enumerate() {
+            let w = widths[n] * head_dim;
+            for (s, &l) in lens.iter().enumerate() {
+                let end = s * seq + l as usize;
+                let (real, pad) = (s * seq * w..end * w, end * w..(s + 1) * seq * w);
+                assert_eq!(
+                    bits(&full[n][real.clone()]),
+                    bits(&skip[n][real]),
+                    "{name}, sequence {s}, {heads} heads, head_dim {head_dim}: real rows"
+                );
+                assert!(
+                    skip[n][pad.clone()].iter().all(|&x| x == 0.0),
+                    "{name}, sequence {s}: padding rows are zero"
+                );
+                if n > 0 {
+                    assert!(
+                        full[n][pad].iter().all(|&x| x == 0.0),
+                        "{name}, sequence {s}: the call without lengths has a zero gradient there too"
+                    );
+                }
+            }
+        }
+        // Lengths change nothing outside causal attention.
+        let plain = run(AttentionOptions::default());
+        let ignored = run(AttentionOptions {
+            lengths,
+            ..AttentionOptions::default()
+        });
+        for (a, b) in plain.iter().zip(&ignored) {
+            assert_eq!(bits(a), bits(b), "lengths on a call without causal");
+        }
+    }
+    assert!(SeqLengths::new(&[1; 65]).is_none());
+    assert_eq!(lengths.map(|l| l.get().to_vec()), Some(lens.to_vec()));
+}
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]

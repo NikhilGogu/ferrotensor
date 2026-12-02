@@ -32,7 +32,7 @@ mod skinny;
 mod small_m;
 mod training;
 
-pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
+pub use attention::{AttentionOptions, RopeFreqs, RopeTableError, SeqLengths};
 pub(crate) use coop::{autotune_requested, coop_check_failed};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
 pub use flash_coop::FLASH_COOP_ENV;
@@ -782,6 +782,19 @@ impl ComputeEngine {
 
 /// A 4-byte storage buffer bound where a kernel needs a buffer that is unused.
 /// Counted like [`uniform_buffer`].
+/// A storage buffer holding `contents`, made for one call.
+fn storage_with(ctx: &WgpuContext, label: &'static str, contents: &[u8]) -> Scratch {
+    ctx.memory().count_dispatch_buffer(contents.len() as u64);
+    let buffer = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    Scratch(buffer)
+}
+
 fn dummy_storage(ctx: &WgpuContext) -> Scratch {
     ctx.memory().count_dispatch_buffer(4);
     let buffer = ctx

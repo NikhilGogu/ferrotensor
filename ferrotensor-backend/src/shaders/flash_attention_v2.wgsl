@@ -48,7 +48,7 @@ struct FlashV2Params {
     num_kv_heads: u32,
     dropout_prob: f32,
     seed_val: u32,
-    has_mask: u32,
+    has_mask: u32,       // 1: an additive mask; 2: the sequences' lengths (see fa_len)
     causal_offset: u32,
     // Mask strides; 0 broadcasts that dimension.
     mask_stride_b: u32,
@@ -64,6 +64,15 @@ struct FlashV2Params {
 @group(0) @binding(5) var<storage, read> flash_v2_mask: array<f32>;
 // Per (batch, head, query) row: [unused here, LSE]; only flash_attention_v2_metal binds it.
 @group(0) @binding(6) var<storage, read_write> flash_v2_stats: array<f32>;
+
+// Rows [0, fa_len(b)) of sequence b are real and the rest are padding. With
+// has_mask 2 the mask binding holds each sequence's real length (as f32) in
+// place of a mask.
+fn fa_len(b: u32) -> u32 {
+    let seq = flash_v2_params.seq_q;
+    if (flash_v2_params.has_mask != 2u) { return seq; }
+    return min(u32(flash_v2_mask[b]), seq);
+}
 
 // Simple 3D hash for dropout RNG. Shared with the backward kernels, which
 // must regenerate exactly the same keep/drop decisions.
@@ -166,6 +175,23 @@ fn flash_attention_v2_metal(
     var q_reg: array<vec4<f32>, 4>;
     var acc: array<vec4<f32>, 4>;
     let q_base = ((batch_idx * p.seq_q + q_idx) * p.num_heads + head_idx) * d_len;
+    // A tile of padding rows writes zeros and reads no key.
+    let len = fa_len(batch_idx);
+    if (q_start >= len) {
+        if (valid) {
+            if (p.write_stats == 1u && lane == 0u) {
+                flash_v2_stats[2u * ((batch_idx * p.num_heads + head_idx) * p.seq_q + q_idx) + 1u] = 0.0;
+            }
+            for (var i = 0u; i < n_sl; i++) {
+                let d = (lane + i * FA_TPR) * 4u;
+                flash_v2_out[q_base + d] = 0.0;
+                if (d + 1u < d_len) { flash_v2_out[q_base + d + 1u] = 0.0; }
+                if (d + 2u < d_len) { flash_v2_out[q_base + d + 2u] = 0.0; }
+                if (d + 3u < d_len) { flash_v2_out[q_base + d + 3u] = 0.0; }
+            }
+        }
+        return;
+    }
     for (var i = 0u; i < FA_SLICES; i++) {
         acc[i] = vec4<f32>(0.0);
         q_reg[i] = vec4<f32>(0.0);
@@ -180,6 +206,8 @@ fn flash_attention_v2_metal(
     let q_last_abs = min(q_start + FA_TILE_Q, p.seq_q) - 1u + p.causal_offset;
     var k_end = p.seq_k;
     if (p.causal == 1u) { k_end = min(p.seq_k, q_last_abs + 1u); }
+    // No real query sees a key past the length (lengths come only with causal self-attention).
+    if (len < p.seq_q) { k_end = min(k_end, len); }
     var k_begin = 0u;
     if (p.window > 0u) {
         if (q_first_abs + 1u > p.window) { k_begin = q_first_abs + 1u - p.window; }
@@ -268,10 +296,11 @@ fn flash_attention_v2_metal(
             // every backward P_ij zero, as the backward's own sweep does.
             var lse = 3.0e38;
             if (l_run > 0.0) { lse = m_run + log(l_run); }
-            flash_v2_stats[2u * (bh * p.seq_q + q_idx) + 1u] = lse;
+            // A padding row of the tile that holds the sequence's end: zero, like the rows past it.
+            flash_v2_stats[2u * (bh * p.seq_q + q_idx) + 1u] = select(0.0, lse, q_idx < len);
         }
         for (var i = 0u; i < n_sl; i++) {
-            let o = acc[i] * inv;
+            let o = select(vec4<f32>(0.0), acc[i] * inv, q_idx < len);
             let d = (lane + i * FA_TPR) * 4u;
             flash_v2_out[q_base + d] = o.x;
             if (d + 1u < d_len) { flash_v2_out[q_base + d + 1u] = o.y; }

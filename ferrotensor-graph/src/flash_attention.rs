@@ -425,6 +425,7 @@ impl GroupedQueryAttention {
             window: self.window,
             dropout_prob: self.dropout_prob,
             seed: self.seed,
+            lengths: None,
         };
         engine.flash_attention_v2_with(ctx, q, k, v, &output, &opts, mask);
 
