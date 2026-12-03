@@ -111,7 +111,11 @@ fn fused_reduce(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
 
 impl Coop {
     /// The reduction kernel for `epilogue`, compiled the first time it runs.
-    fn fused_reduce_kernel(&self, ctx: &WgpuContext, epilogue: EpilogueKind) -> Arc<Kernel> {
+    pub(in crate::engine) fn fused_reduce_kernel(
+        &self,
+        ctx: &WgpuContext,
+        epilogue: EpilogueKind,
+    ) -> Arc<Kernel> {
         self.fused_reduce.get(epilogue, || {
             let mut src = reduce_source(epilogue);
             if self.immediates {
@@ -258,7 +262,9 @@ impl ComputeEngine {
             (gx, gy, split),
             tune,
         );
-        let reduce = coop.fused_reduce_kernel(ctx, r.epilogue);
+        let reduce = self
+            .stand_in(super::super::Wanted::FusedReduce(r.epilogue))
+            .unwrap_or_else(|| coop.fused_reduce_kernel(ctx, r.epilogue));
         let words = r.params_words(split, epilogue::params_vec4s(r.epilogue));
         let params = uniform(ctx, bytemuck::cast_slice(&words));
         let label = KernelLabel {
@@ -288,7 +294,9 @@ impl ComputeEngine {
         (rows, tune): (u32, Option<u64>),
     ) -> Arc<Kernel> {
         let compiling = Instant::now();
-        let kernel = coop.kernel(ctx, key, rows);
+        let kernel = self
+            .stand_in(super::super::Wanted::Coop(key, rows))
+            .unwrap_or_else(|| coop.kernel(ctx, key, rows));
         if tune.is_some() {
             if let Some(mut tuner) = coop.tuner() {
                 tuner.charge(compiling.elapsed());

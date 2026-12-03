@@ -3,8 +3,8 @@
 use crate::context::Dispatch;
 use crate::kernel_timing::KernelLabel;
 use crate::{UnifiedTensor, WgpuContext};
-use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -298,6 +298,27 @@ impl<K: Eq + Hash> KernelCache<K> {
     fn get(&self, key: K, build: impl FnOnce() -> Kernel) -> Arc<Kernel> {
         Arc::clone(self.slot(key).get_or_init(|| Arc::new(build())))
     }
+}
+
+/// A kernel that an op asked for inside a compile-only pass (see
+/// [`ComputeEngine::compile_only`]), built when the pass ends.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Wanted {
+    SmallM(small_m::SmallMKey),
+    Skinny(skinny::SkinnyKey),
+    FusedReference(matmul_fused::ReferenceKey),
+    LoraGroup(lora_group::Key),
+    /// A cooperative matmul kernel and the rows of its product.
+    Coop(coop::CoopKey, u32),
+    FusedReduce(coop::EpilogueKind),
+    /// The cooperative flash kernels for this many rows per workgroup.
+    FlashForward(u32),
+    FlashBackward(u32),
+}
+
+thread_local! {
+    /// The kernels asked for by the compile-only pass running on this thread.
+    static WANTED: RefCell<HashSet<Wanted>> = RefCell::new(HashSet::new());
 }
 
 /// Workgroup grid for `groups` 1-D workgroups. Grids wider than 65535 (the
@@ -668,8 +689,70 @@ impl ComputeEngine {
     /// Other threads are not affected. Running a run's ops once this way on
     /// placeholder data of the run's shapes builds its kernels ahead of time,
     /// for instance while the weights load.
-    pub fn compile_only<T>(&self, work: impl FnOnce() -> T) -> T {
-        crate::context::with_compile_only(work)
+    pub fn compile_only<T>(&self, ctx: &WgpuContext, work: impl FnOnce() -> T) -> T {
+        let outer = WANTED.with(|wanted| wanted.take());
+        let value = crate::context::with_compile_only(work);
+        let wanted = WANTED.with(|wanted| wanted.replace(outer));
+        // The kernels are built on the cores, each the way its first real use
+        // would build it.
+        crate::par::map(wanted.into_iter().collect(), |w| self.build_wanted(ctx, w));
+        value
+    }
+
+    /// Inside a compile-only pass, notes `wanted` for the pass to build at its
+    /// end and returns true; the caller then records nothing. False outside.
+    fn want(&self, wanted: Wanted) -> bool {
+        let inside = crate::context::compiling_only();
+        if inside {
+            WANTED.with(|set| set.borrow_mut().insert(wanted));
+        }
+        inside
+    }
+
+    /// For a cached kernel's lookup: `None` outside a compile-only pass;
+    /// inside one, notes `wanted` and returns a kernel that stands in for it
+    /// (the engine's `add`), which is never bound or dispatched there.
+    fn stand_in(&self, wanted: Wanted) -> Option<Arc<Kernel>> {
+        self.want(wanted).then(|| {
+            Arc::new(Kernel {
+                pipeline: Arc::clone(&self.add.pipeline),
+                layout: self.add.layout.clone(),
+                entry_point: self.add.entry_point,
+            })
+        })
+    }
+
+    /// Builds the kernel `wanted` names, unless it is built.
+    fn build_wanted(&self, ctx: &WgpuContext, wanted: Wanted) {
+        let coop = self.coop.as_ref();
+        let flash = coop.and_then(|c| c.flash.as_ref());
+        match wanted {
+            Wanted::SmallM(key) => drop(self.small_m_kernel(ctx, key)),
+            Wanted::Skinny(key) => drop(self.skinny_kernel(ctx, key)),
+            Wanted::FusedReference(key) => drop(self.fused_reference_kernel(ctx, key)),
+            // An error comes back again when the kernel is used.
+            Wanted::LoraGroup(key) => drop(self.lora_group_kernel(ctx, key)),
+            Wanted::Coop(key, rows) => {
+                if let Some(coop) = coop {
+                    drop(coop.kernel(ctx, key, rows));
+                }
+            }
+            Wanted::FusedReduce(epilogue) => {
+                if let Some(coop) = coop {
+                    drop(coop.fused_reduce_kernel(ctx, epilogue));
+                }
+            }
+            Wanted::FlashForward(rows) => {
+                if let Some(flash) = flash {
+                    flash.forward_kernel(ctx, rows);
+                }
+            }
+            Wanted::FlashBackward(rows) => {
+                if let Some(flash) = flash {
+                    flash.backward_kernels(ctx, rows);
+                }
+            }
+        }
     }
 
     /// Whether the kernels read their parameters from immediates rather than

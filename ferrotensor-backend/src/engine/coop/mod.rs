@@ -315,7 +315,12 @@ impl Coop {
     }
 
     /// The compiled kernel for `key`, for a product of `rows` output rows.
-    fn kernel(&self, ctx: &WgpuContext, key: CoopKey, rows: u32) -> Arc<Kernel> {
+    pub(in crate::engine) fn kernel(
+        &self,
+        ctx: &WgpuContext,
+        key: CoopKey,
+        rows: u32,
+    ) -> Arc<Kernel> {
         // From UNCHECKED_MIN_ROWS rows up, and while FERROTENSOR_SHADER_CHECKS is
         // unset, the module is built without bounds checks and without loop
         // bounding. That is safe because every global read and write of the
@@ -588,7 +593,9 @@ impl ComputeEngine {
         let (split, kps) = split_k(k, tile.bk, config.split);
         let key = coop_key(tile, transposed_b, (k, n));
         let compiling = Instant::now();
-        let kernel = coop.kernel(ctx, key, m);
+        let kernel = self
+            .stand_in(super::Wanted::Coop(key, m))
+            .unwrap_or_else(|| coop.kernel(ctx, key, m));
         if tune.is_some() {
             // A trial's compile time is part of what tuning costs.
             if let Some(mut tuner) = coop.tuner() {

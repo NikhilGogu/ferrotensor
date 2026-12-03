@@ -339,7 +339,14 @@ fn grid_check(what: &str, (x, y, z): (u32, u32, u32)) -> Result<(), String> {
 }
 
 impl ComputeEngine {
-    fn lora_group_kernel(&self, ctx: &WgpuContext, key: Key) -> Result<Arc<Kernel>, String> {
+    pub(super) fn lora_group_kernel(
+        &self,
+        ctx: &WgpuContext,
+        key: Key,
+    ) -> Result<Arc<Kernel>, String> {
+        if let Some(stand_in) = self.stand_in(super::Wanted::LoraGroup(key)) {
+            return Ok(stand_in);
+        }
         let slot = self.lora_group.slot(key);
         if let Some(kernel) = slot.get() {
             return Ok(Arc::clone(kernel));

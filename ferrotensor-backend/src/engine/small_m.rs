@@ -500,7 +500,10 @@ impl ComputeEngine {
 
     /// The small-M kernel for `key`, compiled on first use. Each tile is its
     /// own shader module, so tiles that never run cost nothing.
-    fn small_m_kernel(&self, ctx: &WgpuContext, key: SmallMKey) -> Arc<Kernel> {
+    pub(super) fn small_m_kernel(&self, ctx: &WgpuContext, key: SmallMKey) -> Arc<Kernel> {
+        if let Some(stand_in) = self.stand_in(super::Wanted::SmallM(key)) {
+            return stand_in;
+        }
         self.small_m.get(key, || {
             let mut src = source(key.tile, key.transposed_b, key.format);
             if self.immediates {

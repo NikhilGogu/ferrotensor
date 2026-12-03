@@ -521,7 +521,14 @@ impl ComputeEngine {
     }
 
     /// The reference kernel for `key`, compiled the first time it runs.
-    fn fused_reference_kernel(&self, ctx: &WgpuContext, key: ReferenceKey) -> Arc<Kernel> {
+    pub(super) fn fused_reference_kernel(
+        &self,
+        ctx: &WgpuContext,
+        key: ReferenceKey,
+    ) -> Arc<Kernel> {
+        if let Some(stand_in) = self.stand_in(super::Wanted::FusedReference(key)) {
+            return stand_in;
+        }
         self.fused_ref.get(key, || {
             let mut src = coop::reference_source(key.0, key.1, key.2);
             if self.immediates {

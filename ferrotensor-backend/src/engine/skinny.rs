@@ -243,7 +243,10 @@ impl ComputeEngine {
         (self.skinny_fits(tile) && gx <= MAX_GROUPS && gy <= MAX_GROUPS).then_some(tile)
     }
 
-    fn skinny_kernel(&self, ctx: &WgpuContext, key: SkinnyKey) -> Arc<Kernel> {
+    pub(super) fn skinny_kernel(&self, ctx: &WgpuContext, key: SkinnyKey) -> Arc<Kernel> {
+        if let Some(stand_in) = self.stand_in(super::Wanted::Skinny(key)) {
+            return stand_in;
+        }
         self.skinny.get(key, || {
             let mut src = source(key);
             if self.immediates {

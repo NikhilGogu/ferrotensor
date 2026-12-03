@@ -119,7 +119,9 @@ fn a_compile_only_pass_builds_the_kernel_and_runs_nothing() {
     ctx.synchronize();
 
     let before = ctx.gpu_counters();
-    engine.compile_only(|| engine.matmul_into(&ctx, &a, &b, &out, Epilogue::STORE));
+    engine.compile_only(&ctx, || {
+        engine.matmul_into(&ctx, &a, &b, &out, Epilogue::STORE);
+    });
     let pass = ctx.gpu_counters().since(&before);
     assert_eq!((pass.pipelines, pass.dispatches), (1, 0), "{pass:?}");
     let untouched = pollster::block_on(out.to_vec(&ctx)).unwrap();

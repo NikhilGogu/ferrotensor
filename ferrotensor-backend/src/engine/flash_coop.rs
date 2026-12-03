@@ -252,14 +252,14 @@ impl FlashCoop {
     }
 
     /// The forward pipeline for `rows` rows, compiled on first use.
-    fn forward_kernel(&self, ctx: &WgpuContext, rows: u32) -> &Kernel {
+    pub(super) fn forward_kernel(&self, ctx: &WgpuContext, rows: u32) -> &Kernel {
         self.kernels[usize::from(rows == NARROW)]
             .fwd
             .get_or_init(|| self.kernel(ctx, rows, "flash_coop_fwd"))
     }
 
     /// The dQ and dK/dV pipelines for `rows` rows, compiled on first use.
-    fn backward_kernels(&self, ctx: &WgpuContext, rows: u32) -> &(Kernel, Kernel) {
+    pub(super) fn backward_kernels(&self, ctx: &WgpuContext, rows: u32) -> &(Kernel, Kernel) {
         self.kernels[usize::from(rows == NARROW)]
             .bwd
             .get_or_init(|| {
@@ -445,7 +445,11 @@ impl ComputeEngine {
         let table = flash.rope_buffer(ctx, params.1, shape.seq_q.max(shape.seq_k));
         self.run(
             ctx,
-            flash.forward_kernel(ctx, rows),
+            if self.want(super::Wanted::FlashForward(rows)) {
+                &self.add
+            } else {
+                flash.forward_kernel(ctx, rows)
+            },
             &[
                 (0, q.buffer()),
                 (1, k.buffer()),
@@ -486,7 +490,11 @@ impl ComputeEngine {
         let table = flash.rope_buffer(ctx, rope, shape.seq_q.max(shape.seq_k));
         self.run(
             ctx,
-            &flash.backward_kernels(ctx, rows).0,
+            if self.want(super::Wanted::FlashBackward(rows)) {
+                &self.add
+            } else {
+                &flash.backward_kernels(ctx, rows).0
+            },
             &[
                 (0, q.buffer()),
                 (1, k.buffer()),
@@ -528,7 +536,11 @@ impl ComputeEngine {
         let table = flash.rope_buffer(ctx, rope, shape.seq_q.max(shape.seq_k));
         self.run(
             ctx,
-            &flash.backward_kernels(ctx, rows).1,
+            if self.want(super::Wanted::FlashBackward(rows)) {
+                &self.add
+            } else {
+                &flash.backward_kernels(ctx, rows).1
+            },
             &[
                 (0, q.buffer()),
                 (1, k.buffer()),
