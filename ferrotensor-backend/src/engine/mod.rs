@@ -688,8 +688,13 @@ impl ComputeEngine {
     /// happen, on data no kernel has written; the autotuner is not consulted.
     /// Other threads are not affected. Running a run's ops once this way on
     /// placeholder data of the run's shapes builds its kernels ahead of time,
-    /// for instance while the weights load.
+    /// for instance while the weights load. A pass inside another leaves its
+    /// kernels to the outer pass, which builds them all on the cores at its
+    /// end.
     pub fn compile_only<T>(&self, ctx: &WgpuContext, work: impl FnOnce() -> T) -> T {
+        if crate::context::compiling_only() {
+            return work();
+        }
         let outer = WANTED.with(|wanted| wanted.take());
         let value = crate::context::with_compile_only(work);
         let wanted = WANTED.with(|wanted| wanted.replace(outer));

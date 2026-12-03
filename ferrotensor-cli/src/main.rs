@@ -1531,6 +1531,63 @@ async fn score_example(
     })
 }
 
+/// Batches of the first epoch that `train` looks at for its compile-only
+/// pass (see [`ferrotensor_trainer::Trainer::batches_for_kernels`]).
+const KERNEL_PASS_BATCHES: usize = 512;
+
+/// The held-out examples, of the first `limit`, whose forward passes in
+/// [`score_example`] ask for kernels the ones before them may not: the first
+/// of each length in 64-token steps, below or from the rows the
+/// cooperative-matrix kernels take, and with or without the head over row
+/// chunks (as [`ferrotensor_trainer::Trainer::batches_for_kernels`] steps
+/// the rows of a training pass).
+fn examples_for_kernels<'a>(
+    base: &Loaded,
+    ds: &'a TextDataset,
+    limit: usize,
+) -> Vec<&'a ferrotensor_trainer::TrainingExample> {
+    let mut seen = std::collections::HashSet::new();
+    ds.examples()
+        .iter()
+        .take(limit)
+        .filter(|ex| {
+            let rows = ex.input_ids.len();
+            seen.insert((
+                rows.div_ceil(64),
+                rows < COOP_MIN_ROWS,
+                rows < FLASH_COOP_MIN_ROWS,
+                head_chunk_rows(rows, base.config.vocab_size).is_some(),
+            ))
+        })
+        .collect()
+}
+
+/// The ops of [`score_example`] without its readback, for a compile-only
+/// pass ([`ComputeEngine::compile_only`]), which builds their kernels.
+fn score_example_kernels(
+    base: &Loaded,
+    model: &Lfm2Model,
+    ex: &ferrotensor_trainer::TrainingExample,
+) -> Result<()> {
+    let chunk_rows = head_chunk_rows(ex.input_ids.len(), base.config.vocab_size)
+        .filter(|_| model.supports_head_input());
+    if let Some(chunk_rows) = chunk_rows {
+        let hidden = no_grad(|| model.forward_head_input(&base.engine, &ex.input_ids, None, None))
+            .ok_or("the model gave no hidden states for the chunked evaluation")?;
+        chunked_head_loss(
+            &model.lm_head,
+            &hidden,
+            &ex.target_ids,
+            &ex.loss_mask,
+            chunk_rows,
+            &base.engine,
+        )?;
+    } else {
+        no_grad(|| model.forward(&base.engine, &ex.input_ids, 0, None, None));
+    }
+    Ok(())
+}
+
 /// Scores held-out preference pairs during `train --task dpo`, prints the
 /// means, appends them to `metrics.jsonl` and returns the DPO loss.
 #[expect(
@@ -2919,16 +2976,30 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         base.tokenizer.pad_token_id,
     )
     .with_seed(args.seed);
-    // Before the held-out pass, a pass over the first batch of the first
-    // epoch builds the kernels that training asks for, on the cores, and
-    // runs nothing (`Trainer::build_kernels_for`); the loop below starts
-    // every epoch with its own reset.
+    // Before the held-out pass, one compile-only pass builds on the cores
+    // the kernels that the held-out pass and the first epoch ask for, and
+    // runs nothing: a forward over a held-out example of each length class
+    // and the training passes over the batches of the epoch that
+    // `Trainer::batches_for_kernels` picks (`Trainer::build_kernels_for`).
+    // The loop below starts every epoch with its own reset.
     if !dpo_task {
         loader.set_epoch(0);
         loader.reset();
-        if let Some(batch) = loader.next() {
-            trainer.build_kernels_for(&batch, &train_params)?;
-        }
+        let batches =
+            trainer.batches_for_kernels(std::iter::from_fn(|| loader.next()), KERNEL_PASS_BATCHES);
+        let held_out = eval_ds
+            .as_ref()
+            .map(|ds| examples_for_kernels(&base, ds, args.eval_samples))
+            .unwrap_or_default();
+        base.engine.compile_only(&base.ctx, || -> Result<()> {
+            for ex in held_out {
+                score_example_kernels(&base, &trainer.model, ex)?;
+            }
+            for batch in &batches {
+                trainer.build_kernels_for(batch, &train_params)?;
+            }
+            Ok(())
+        })?;
     }
 
     let eval_loss_before = match (&eval_ds, &eval_pairs) {

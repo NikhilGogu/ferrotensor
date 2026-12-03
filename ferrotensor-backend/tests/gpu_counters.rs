@@ -138,6 +138,48 @@ fn a_compile_only_pass_builds_the_kernel_and_runs_nothing() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn a_compile_only_pass_inside_another_leaves_its_kernels_to_the_outer_one() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    // Two small-M products, `a @ b` and `a @ b^T`, so two kernels.
+    let (m, k, n) = (32, 256, 256);
+    let a = UnifiedTensor::new(&ctx, &vec![1.0; m * k], &[m, k]);
+    let b1 = UnifiedTensor::new(&ctx, &vec![0.5; k * n], &[k, n]);
+    let b2 = UnifiedTensor::new(&ctx, &vec![0.5; n * k], &[n, k]);
+    let out1 = UnifiedTensor::new(&ctx, &vec![7.0; m * n], &[m, n]);
+    let out2 = UnifiedTensor::new(&ctx, &vec![7.0; m * n], &[m, n]);
+    ctx.synchronize();
+
+    let before = ctx.gpu_counters();
+    let mut inner_built = u64::MAX;
+    engine.compile_only(&ctx, || {
+        engine.matmul_into(&ctx, &a, &b1, &out1, Epilogue::STORE);
+        let start = ctx.gpu_counters();
+        engine.compile_only(&ctx, || engine.matmul_bt(&ctx, &a, &b2, &out2));
+        inner_built = ctx.gpu_counters().since(&start).pipelines;
+    });
+    assert_eq!(inner_built, 0, "the inner pass built nothing");
+    let pass = ctx.gpu_counters().since(&before);
+    assert_eq!((pass.pipelines, pass.dispatches), (2, 0), "{pass:?}");
+    for out in [&out1, &out2] {
+        let untouched = pollster::block_on(out.to_vec(&ctx)).unwrap();
+        assert!(untouched.iter().all(|&v| v == 7.0), "nothing ran");
+    }
+
+    let before = ctx.gpu_counters();
+    engine.matmul_into(&ctx, &a, &b1, &out1, Epilogue::STORE);
+    engine.matmul_bt(&ctx, &a, &b2, &out2);
+    let values = pollster::block_on(out2.to_vec(&ctx)).unwrap();
+    let run = ctx.gpu_counters().since(&before);
+    assert_eq!(
+        run.pipelines, 0,
+        "both were built by the outer pass: {run:?}"
+    );
+    assert_eq!(values, vec![128.0; m * n]);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn dispatches_sharing_a_pass_see_each_others_writes() {
     let ctx = pollster::block_on(WgpuContext::new());
     let engine = ComputeEngine::new(&ctx);

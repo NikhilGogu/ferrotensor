@@ -194,6 +194,20 @@ pub fn padded_length(longest: usize, sequences: usize, length_bucket: usize) -> 
     longest.div_ceil(bucket) * bucket
 }
 
+/// A row count of a training pass in the steps of
+/// [`Trainer::batches_for_kernels`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PassRows {
+    /// The sequences' own tokens.
+    Tokens(usize),
+    /// The sequences padded to a common length.
+    Padded(usize),
+    /// The rows the head runs on.
+    Head(usize),
+    /// The sequences and their padded length.
+    Attention(usize, usize),
+}
+
 /// Stats of a step with no supervised tokens.
 const EMPTY_STATS: StepStats = StepStats {
     loss: 0.0,
@@ -914,6 +928,79 @@ impl Trainer {
         self.backward_mark = kept.2;
         self.optimizer.zero_grad(train_params);
         pass
+    }
+
+    /// From the first `limit` of `batches`, in order, the ones whose passes
+    /// of [`build_kernels_for`](Self::build_kernels_for) ask for kernels that
+    /// the batches picked before them may not, as their row counts tell: the
+    /// first batch, and each batch with an accumulation chunk whose rows in
+    /// 64-row steps (the sequences' tokens, the padded rows or the rows the
+    /// head runs on) or whose sequence count and padded length in 64-token
+    /// steps no batch picked before had. The cooperative-matrix matmul's
+    /// tiles are 64 or 128 rows and its row buckets end on multiples of 64,
+    /// and the cooperative attention picks its rows per workgroup from the
+    /// sequences and their padded length, so a batch in the same steps asks
+    /// for the same kernels of those kinds. Kernels that change at finer
+    /// steps, such as the skinny ones, are small and build fast. A pass over
+    /// each picked batch inside one [`ComputeEngine::compile_only`] builds
+    /// them all on the cores at once.
+    pub fn batches_for_kernels(
+        &self,
+        batches: impl IntoIterator<Item = Batch>,
+        limit: usize,
+    ) -> Vec<Batch> {
+        let mut seen = std::collections::HashSet::new();
+        let mut picked = Vec::new();
+        for batch in batches.into_iter().take(limit) {
+            let mut new = picked.is_empty();
+            for part in self.pass_rows(&batch) {
+                new |= seen.insert(part);
+            }
+            if new {
+                picked.push(batch);
+            }
+        }
+        picked
+    }
+
+    /// The row counts of the passes of [`train_batch`](Self::train_batch)
+    /// over `batch` at the start of an accumulation window, as the steps of
+    /// [`batches_for_kernels`](Self::batches_for_kernels).
+    fn pass_rows(&self, batch: &Batch) -> Vec<PassRows> {
+        const STEP: usize = 64;
+        let seqs = supervised_sequences(batch);
+        let room = self.grad_accum_steps.max(1);
+        let vocab = self.model.lm_head.out_features();
+        let mut rows = Vec::new();
+        for chunk in seqs.chunks(room) {
+            let lens = chunk.iter().map(|s| s.0.len().min(s.1.len()));
+            let longest = lens.clone().max().unwrap_or(0);
+            let padded_len = padded_length(longest, chunk.len(), self.length_bucket);
+            let padded = padded_len * chunk.len();
+            let supervised: usize = chunk
+                .iter()
+                .map(|&(input_ids, target_ids, mask)| {
+                    let len = input_ids.len().min(target_ids.len());
+                    (0..len)
+                        .filter(|&i| {
+                            mask.get(i).is_some_and(|&m| m != 0) && (target_ids[i] as usize) < vocab
+                        })
+                        .count()
+                })
+                .sum();
+            let head = if self.head_on_supervised_rows && supervised > 0 && supervised < padded {
+                supervised
+            } else {
+                padded
+            };
+            rows.extend([
+                PassRows::Tokens(lens.sum::<usize>().div_ceil(STEP)),
+                PassRows::Padded(padded.div_ceil(STEP)),
+                PassRows::Head(head.div_ceil(STEP)),
+                PassRows::Attention(chunk.len(), padded_len.div_ceil(STEP)),
+            ]);
+        }
+        rows
     }
 
     /// Train on every sequence of `batch`. Sequences without supervised

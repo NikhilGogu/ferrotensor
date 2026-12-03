@@ -648,6 +648,55 @@ fn building_the_kernels_ahead_leaves_none_for_the_first_step() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn one_pass_over_the_picked_batches_builds_their_kernels() {
+    // A batch in other 64-row steps is picked and one in the steps of a
+    // batch before it is not; one compile-only pass over the picked batches
+    // builds every kernel that training on them asks for.
+    let dir = TempDir::new("prebuild-picked");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let short = [(0, 10, 0), (2, 12, 3), (5, 12, 0), (1, 11, 4)];
+    let again = [(1, 11, 0), (3, 13, 3), (6, 13, 0), (2, 12, 4)];
+    let long = [(0, 22, 0), (2, 23, 3), (1, 24, 0), (3, 21, 2)];
+    let batches = || {
+        [&short[..], &again[..], &long[..]]
+            .into_iter()
+            .map(|spans| make_batch(&pattern_pieces(spans)))
+            .collect::<Vec<Batch>>()
+    };
+    let model = build_model(&gpu, dir.path());
+    let (_, params) = sorted_lora_params(&model);
+    let mut t = trainer(&gpu, model, 1e-2).with_grad_accum_steps(4);
+
+    let picked = t.batches_for_kernels(batches(), 16);
+    let firsts: Vec<_> = picked.iter().map(|b| b.input_ids[0].clone()).collect();
+    let all = batches();
+    assert_eq!(
+        firsts,
+        [all[0].input_ids[0].clone(), all[2].input_ids[0].clone()]
+    );
+    assert_eq!(t.batches_for_kernels(batches(), 1).len(), 1, "the limit");
+
+    let before = gpu.ctx.gpu_counters();
+    gpu.engine.compile_only(&gpu.ctx, || {
+        for batch in &picked {
+            t.build_kernels_for(batch, &params).expect("pass");
+        }
+    });
+    let pass = gpu.ctx.gpu_counters().since(&before);
+    assert!(pass.pipelines > 0, "the pass built kernels: {pass:?}");
+    assert_eq!(pass.dispatches, 0, "and ran none: {pass:?}");
+
+    for batch in &picked {
+        let before = gpu.ctx.gpu_counters();
+        t.train_batch(batch, &params).expect("train");
+        let step = gpu.ctx.gpu_counters().since(&before);
+        assert_eq!(step.pipelines, 0, "the batch built nothing: {step:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn building_the_kernels_ahead_changes_no_result() {
     // Bit for bit the same stats and adapters with the pass as without it.
     let dir = TempDir::new("prebuild-same");
