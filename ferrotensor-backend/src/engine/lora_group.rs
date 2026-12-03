@@ -24,7 +24,7 @@
 
 use super::{immediate_params, uniform, Arg, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use wgpu::Buffer;
 
 /// Most projections one grouped dispatch serves.
@@ -340,11 +340,8 @@ fn grid_check(what: &str, (x, y, z): (u32, u32, u32)) -> Result<(), String> {
 
 impl ComputeEngine {
     fn lora_group_kernel(&self, ctx: &WgpuContext, key: Key) -> Result<Arc<Kernel>, String> {
-        let mut cache = self
-            .lora_group
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(kernel) = cache.get(&key) {
+        let slot = self.lora_group.slot(key);
+        if let Some(kernel) = slot.get() {
             return Ok(Arc::clone(kernel));
         }
         let mut src = source(key)?;
@@ -352,10 +349,10 @@ impl ComputeEngine {
             src = immediate_params(&src);
         }
         let entry = key.kind.entry();
-        let module = ctx.shader_checks().module(&ctx.device, entry, src);
-        let kernel = Arc::new(Kernel::new(ctx, &module, entry));
-        cache.insert(key, Arc::clone(&kernel));
-        Ok(kernel)
+        Ok(Arc::clone(slot.get_or_init(|| {
+            let module = ctx.shader_checks().module(&ctx.device, entry, src);
+            Arc::new(Kernel::new(ctx, &module, entry))
+        })))
     }
 
     /// Records the kernel for `key` over `buffers` (in [`slots`] order) with

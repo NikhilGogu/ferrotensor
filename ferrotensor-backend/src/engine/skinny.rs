@@ -14,7 +14,7 @@
 use super::{immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 /// Most output columns the router sends to the skinny kernel.
 pub(super) const SKINNY_MAX_COLS: u32 = 64;
@@ -244,8 +244,7 @@ impl ComputeEngine {
     }
 
     fn skinny_kernel(&self, ctx: &WgpuContext, key: SkinnyKey) -> Arc<Kernel> {
-        let mut cache = self.skinny.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(cache.entry(key).or_insert_with(|| {
+        self.skinny.get(key, || {
             let mut src = source(key);
             if self.immediates {
                 src = immediate_params(&src);
@@ -253,8 +252,8 @@ impl ComputeEngine {
             let module = ctx
                 .shader_checks()
                 .module(&ctx.device, "matmul_skinny", src);
-            Arc::new(Kernel::new(ctx, &module, "matmul_skinny"))
-        }))
+            Kernel::new(ctx, &module, "matmul_skinny")
+        })
     }
 
     /// Records the skinny kernel with `tile` for `out = alpha * a @ op(b) +

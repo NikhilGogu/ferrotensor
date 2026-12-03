@@ -34,10 +34,11 @@
 //! residual, a bias or an accumulate never sees a partial sum.
 
 use super::coop::{self, EpilogueKind, LoaderKind, MAX_SEGMENTS, MAX_SOURCES, SOURCE_BINDING};
-use super::{grid, immediate_params, uniform, Arg, ComputeEngine, Epilogue, Kernel, Params};
+use super::{
+    grid, immediate_params, uniform, Arg, ComputeEngine, Epilogue, Kernel, KernelCache, Params,
+};
 use crate::{DType, UnifiedTensor, WgpuContext};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 /// The first operand `a` of a fused product, in f32.
 #[derive(Clone, Copy)]
@@ -521,11 +522,7 @@ impl ComputeEngine {
 
     /// The reference kernel for `key`, compiled the first time it runs.
     fn fused_reference_kernel(&self, ctx: &WgpuContext, key: ReferenceKey) -> Arc<Kernel> {
-        let mut cache = self
-            .fused_ref
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(cache.entry(key).or_insert_with(|| {
+        self.fused_ref.get(key, || {
             let mut src = coop::reference_source(key.0, key.1, key.2);
             if self.immediates {
                 src = immediate_params(&src);
@@ -533,8 +530,8 @@ impl ComputeEngine {
             let module = ctx
                 .shader_checks()
                 .module(&ctx.device, "matmul_fused_ref", src);
-            Arc::new(Kernel::new(ctx, &module, "fused_ref"))
-        }))
+            Kernel::new(ctx, &module, "fused_ref")
+        })
     }
 
     /// Records the reference kernel for `r`.
@@ -549,4 +546,4 @@ impl ComputeEngine {
 }
 
 /// The reference kernels of an engine, by loader, epilogue and layout of `b`.
-pub(super) type ReferenceKernels = Mutex<HashMap<ReferenceKey, Arc<Kernel>>>;
+pub(super) type ReferenceKernels = KernelCache<ReferenceKey>;

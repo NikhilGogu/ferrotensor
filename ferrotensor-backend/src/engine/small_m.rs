@@ -4,7 +4,7 @@
 use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 /// Fewest output rows the router sends to the small-M kernel. Below this a
 /// row block of at least 16 rows computes mostly padding, and the thin
@@ -501,8 +501,7 @@ impl ComputeEngine {
     /// The small-M kernel for `key`, compiled on first use. Each tile is its
     /// own shader module, so tiles that never run cost nothing.
     fn small_m_kernel(&self, ctx: &WgpuContext, key: SmallMKey) -> Arc<Kernel> {
-        let mut cache = self.small_m.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(cache.entry(key).or_insert_with(|| {
+        self.small_m.get(key, || {
             let mut src = source(key.tile, key.transposed_b, key.format);
             if self.immediates {
                 src = immediate_params(&src);
@@ -510,8 +509,8 @@ impl ComputeEngine {
             let module = ctx
                 .shader_checks()
                 .module(&ctx.device, "matmul_small_m", src);
-            Arc::new(Kernel::new(ctx, &module, "matmul_small_m"))
-        }))
+            Kernel::new(ctx, &module, "matmul_small_m")
+        })
     }
 
     /// Records `out[M, N] = alpha * a[M, K] @ op(b) + beta * out` (`ep`) with

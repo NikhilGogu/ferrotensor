@@ -27,11 +27,10 @@
 //! candidates where they run, when `FERROTENSOR_AUTOTUNE=1`. This file holds
 //! the kernel template, the cache of compiled kernels and the engine methods.
 
-use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
+use super::{grid, immediate_params, uniform, ComputeEngine, Epilogue, Kernel, KernelCache};
 use crate::kernel_timing::KernelLabel;
 use crate::shader_checks::ShaderChecks;
 use crate::{DType, ReadbackError, UnifiedTensor, WgpuContext};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
@@ -142,9 +141,9 @@ pub(super) struct CoopKey {
 /// The cooperative-matrix kernels of a device that has them.
 pub(super) struct Coop {
     /// By key and whether the module was compiled without bounds checks.
-    kernels: Mutex<HashMap<(CoopKey, bool), Arc<Kernel>>>,
+    kernels: KernelCache<(CoopKey, bool)>,
     /// The reduction passes of split fused products, by epilogue.
-    fused_reduce: Mutex<HashMap<EpilogueKind, Arc<Kernel>>>,
+    fused_reduce: KernelCache<EpilogueKind>,
     /// One `u32` counter of staging threads that clamped an `a` value (or a
     /// value the attention kernels staged).
     pub(super) overflows: UnifiedTensor,
@@ -249,8 +248,8 @@ impl Coop {
             || adapter_header(ctx),
         );
         Some(Self {
-            kernels: Mutex::new(HashMap::new()),
-            fused_reduce: Mutex::new(HashMap::new()),
+            kernels: KernelCache::new(),
+            fused_reduce: KernelCache::new(),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
             flash: Some(super::flash_coop::FlashCoop::new()),
             routed: AtomicBool::new(true),
@@ -286,6 +285,10 @@ impl Coop {
         dims: (u32, u32, u32),
         static_cfg: CoopConfig,
     ) -> (CoopConfig, Option<u64>) {
+        // A pass that only builds kernels records no timings for the tuner.
+        if crate::context::compiling_only() {
+            return (static_cfg, None);
+        }
         let Some(mut tuner) = self.tuner() else {
             return (static_cfg, None);
         };
@@ -327,8 +330,7 @@ impl Coop {
         // notes/coop-unchecked-2026-11-22.md. Smaller products keep the
         // context's checks, and the two builds are cached apart.
         let unchecked = rows >= UNCHECKED_MIN_ROWS && !ShaderChecks::env_is_set();
-        let mut cache = self.kernels.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(cache.entry((key, unchecked)).or_insert_with(|| {
+        self.kernels.get((key, unchecked), || {
             let mut src = source(key);
             if self.immediates {
                 src = immediate_source(&src);
@@ -343,27 +345,25 @@ impl Coop {
                 ctx.shader_checks()
             };
             let module = checks.module(&ctx.device, "matmul_coop", src);
-            let pipeline = Arc::new(ctx.device.create_compute_pipeline(
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("matmul_coop"),
-                    layout: None,
-                    module: &module,
-                    entry_point: Some("matmul_coop"),
-                    // The kernel writes every workgroup value before reading it.
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        zero_initialize_workgroup_memory: false,
-                        ..Default::default()
-                    },
-                    cache: None,
+            let pipeline = Arc::new(ctx.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("matmul_coop"),
+                layout: None,
+                module: &module,
+                entry_point: Some("matmul_coop"),
+                // The kernel writes every workgroup value before reading it.
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
                 },
-            ));
+                cache: None,
+            }));
             let layout = pipeline.get_bind_group_layout(0);
-            Arc::new(Kernel {
+            Kernel {
                 pipeline,
                 layout,
                 entry_point: "matmul_coop",
-            })
-        }))
+            }
+        })
     }
 }
 

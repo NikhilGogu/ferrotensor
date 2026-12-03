@@ -12,11 +12,11 @@
 #![allow(clippy::unwrap_used)]
 
 use ferrotensor_backend::{
-    wgpu, ComputeEngine, GpuCounterSnapshot, KernelTiming, KernelTimingMode, UnifiedTensor,
-    WgpuContext,
+    wgpu, ComputeEngine, Epilogue, GpuCounterSnapshot, KernelTiming, KernelTimingMode,
+    UnifiedTensor, WgpuContext,
 };
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const N: usize = 1024;
 
@@ -77,6 +77,61 @@ fn counters_match_a_known_sequence_of_ops() {
         ops.gpu_wait <= ops.readback_time,
         "the only wait was inside the readback: {ops:?}"
     );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn pipelines_are_counted_once_when_built() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let start = ctx.gpu_counters();
+    let engine = ComputeEngine::new(&ctx);
+    let made = ctx.gpu_counters().since(&start);
+    assert!(made.pipelines >= 61, "the engine's own kernels: {made:?}");
+    assert!(made.pipeline_time > Duration::ZERO);
+
+    // A 32-row product runs on a small-M kernel, which is built at its first use.
+    let (m, k, n) = (32, 256, 256);
+    let a = UnifiedTensor::new(&ctx, &vec![1.0; m * k], &[m, k]);
+    let b = UnifiedTensor::new(&ctx, &vec![0.5; k * n], &[k, n]);
+    let out = UnifiedTensor::empty(&ctx, &[m, n]);
+    ctx.synchronize();
+    let mut built = Vec::new();
+    for _ in 0..2 {
+        let before = ctx.gpu_counters();
+        engine.matmul_into(&ctx, &a, &b, &out, Epilogue::STORE);
+        ctx.synchronize();
+        built.push(ctx.gpu_counters().since(&before).pipelines);
+    }
+    assert_eq!(built, [1, 0], "built by the first product only");
+    let values = pollster::block_on(out.to_vec(&ctx)).unwrap();
+    assert_eq!(values, vec![128.0; m * n]);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_compile_only_pass_builds_the_kernel_and_runs_nothing() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let (m, k, n) = (32, 256, 256);
+    let a = UnifiedTensor::new(&ctx, &vec![1.0; m * k], &[m, k]);
+    let b = UnifiedTensor::new(&ctx, &vec![0.5; k * n], &[k, n]);
+    let out = UnifiedTensor::new(&ctx, &vec![7.0; m * n], &[m, n]);
+    ctx.synchronize();
+
+    let before = ctx.gpu_counters();
+    engine.compile_only(|| engine.matmul_into(&ctx, &a, &b, &out, Epilogue::STORE));
+    let pass = ctx.gpu_counters().since(&before);
+    assert_eq!((pass.pipelines, pass.dispatches), (1, 0), "{pass:?}");
+    let untouched = pollster::block_on(out.to_vec(&ctx)).unwrap();
+    assert_eq!(untouched, vec![7.0; m * n], "the product did not run");
+
+    let before = ctx.gpu_counters();
+    engine.matmul_into(&ctx, &a, &b, &out, Epilogue::STORE);
+    let values = pollster::block_on(out.to_vec(&ctx)).unwrap();
+    let run = ctx.gpu_counters().since(&before);
+    assert_eq!(run.pipelines, 0, "{run:?}");
+    assert!(run.dispatches >= 1, "{run:?}");
+    assert_eq!(values, vec![128.0; m * n]);
 }
 
 #[test]

@@ -17,6 +17,30 @@ use wgpu::{Adapter, BindGroup, CommandEncoder, ComputePipeline, Device, Instance
 /// starts on long sequences without waiting for a sync point.
 const MAX_PENDING_OPS: u32 = 128;
 
+thread_local! {
+    /// Set on a thread inside [`ComputeEngine::compile_only`](crate::ComputeEngine::compile_only).
+    static COMPILE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is inside
+/// [`ComputeEngine::compile_only`](crate::ComputeEngine::compile_only), where
+/// kernels are built and no dispatch is recorded.
+pub(crate) fn compiling_only() -> bool {
+    COMPILE_ONLY.with(std::cell::Cell::get)
+}
+
+/// Runs `work` with [`compiling_only`] true on this thread, then restores it.
+pub(crate) fn with_compile_only<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMPILE_ONLY.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(COMPILE_ONLY.with(|flag| flag.replace(true)));
+    work()
+}
+
 /// Queued dispatches are encoded into a pass once this many are waiting. On
 /// an A10G (20 Nov 2026) a step of SmolLM2-135M ran faster the longer the
 /// pass, up to this many, which is the pending-ops cap: each pass costs host
@@ -489,6 +513,9 @@ impl WgpuContext {
         reason = "lock poisoning means another thread panicked while holding the lock"
     )]
     pub(crate) fn record_dispatch(&self, dispatch: Dispatch) {
+        if compiling_only() {
+            return;
+        }
         let mut pending = self.pending.lock().unwrap();
         pending.dispatches.push(dispatch);
         if pending.dispatches.len() >= self.max_pass_dispatches {
@@ -766,6 +793,19 @@ impl WgpuContext {
     /// Totals of the GPU work recorded and waited for on this context.
     pub fn gpu_counters(&self) -> GpuCounterSnapshot {
         self.counters.snapshot()
+    }
+
+    /// Builds the compute pipeline of `desc` on this context's device, counted
+    /// with its wall time in [`GpuCounterSnapshot::pipelines`].
+    pub(crate) fn compute_pipeline(
+        &self,
+        desc: &wgpu::ComputePipelineDescriptor<'_>,
+    ) -> wgpu::ComputePipeline {
+        let start = Instant::now();
+        let pipeline = self.device.create_compute_pipeline(desc);
+        self.counters.pipelines.fetch_add(1, Ordering::Relaxed);
+        GpuCounters::add_elapsed(&self.counters.pipeline_nanos, start);
+        pipeline
     }
 
     /// The runtime checks the built-in kernels are compiled with, read from

@@ -17,7 +17,7 @@ use super::{
 };
 use crate::kernel_timing::KernelLabel;
 use crate::{UnifiedTensor, WgpuContext};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Vec4s of `params` a kernel for `loader` and `epilogue` declares: the sizes
@@ -112,11 +112,7 @@ fn fused_reduce(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
 impl Coop {
     /// The reduction kernel for `epilogue`, compiled the first time it runs.
     fn fused_reduce_kernel(&self, ctx: &WgpuContext, epilogue: EpilogueKind) -> Arc<Kernel> {
-        let mut cache = self
-            .fused_reduce
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(cache.entry(epilogue).or_insert_with(|| {
+        self.fused_reduce.get(epilogue, || {
             let mut src = reduce_source(epilogue);
             if self.immediates {
                 src = immediate_params(&src);
@@ -124,8 +120,8 @@ impl Coop {
             let module = ctx
                 .shader_checks()
                 .module(&ctx.device, "matmul_fused_reduce", src);
-            Arc::new(Kernel::new(ctx, &module, "fused_reduce"))
-        }))
+            Kernel::new(ctx, &module, "fused_reduce")
+        })
     }
 }
 

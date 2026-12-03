@@ -231,20 +231,18 @@ impl FlashCoop {
 
     /// One pipeline of the module for `rows` rows.
     fn kernel(&self, ctx: &WgpuContext, rows: u32, entry_point: &'static str) -> Kernel {
-        let pipeline = Arc::new(ctx.device.create_compute_pipeline(
-            &wgpu::ComputePipelineDescriptor {
-                label: Some(entry_point),
-                layout: None,
-                module: self.module(ctx, rows),
-                entry_point: Some(entry_point),
-                // Every workgroup value is written before it is read.
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    zero_initialize_workgroup_memory: false,
-                    ..Default::default()
-                },
-                cache: None,
+        let pipeline = Arc::new(ctx.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry_point),
+            layout: None,
+            module: self.module(ctx, rows),
+            entry_point: Some(entry_point),
+            // Every workgroup value is written before it is read.
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
             },
-        ));
+            cache: None,
+        }));
         let layout = pipeline.get_bind_group_layout(0);
         Kernel {
             pipeline,

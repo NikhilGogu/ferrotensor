@@ -5,8 +5,9 @@ use crate::kernel_timing::KernelLabel;
 use crate::{UnifiedTensor, WgpuContext};
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use wgpu::{util::DeviceExt, Buffer};
 
 mod attention;
@@ -255,22 +256,47 @@ impl Kernel {
     /// Builds the pipeline for `entry_point` of `module`, zeroing workgroup
     /// memory as `ctx`'s shader checks ask.
     fn new(ctx: &WgpuContext, module: &wgpu::ShaderModule, entry_point: &'static str) -> Self {
-        let pipeline = Arc::new(ctx.device.create_compute_pipeline(
-            &wgpu::ComputePipelineDescriptor {
-                label: Some(entry_point),
-                layout: None,
-                module,
-                entry_point: Some(entry_point),
-                compilation_options: ctx.shader_checks().compilation_options(),
-                cache: None,
-            },
-        ));
+        let pipeline = Arc::new(ctx.compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry_point),
+            layout: None,
+            module,
+            entry_point: Some(entry_point),
+            compilation_options: ctx.shader_checks().compilation_options(),
+            cache: None,
+        }));
         let layout = pipeline.get_bind_group_layout(0);
         Self {
             pipeline,
             layout,
             entry_point,
         }
+    }
+}
+
+/// Kernels built at their first use, in one slot per key. The lock is held
+/// only to find a key's slot, so kernels of different keys can be built at
+/// the same time on different threads, and a caller that asks for a kernel
+/// while another thread builds it waits for that build alone.
+struct KernelCache<K> {
+    slots: Mutex<HashMap<K, Arc<OnceLock<Arc<Kernel>>>>>,
+}
+
+impl<K: Eq + Hash> KernelCache<K> {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The slot of `key`, empty until its kernel is built.
+    fn slot(&self, key: K) -> Arc<OnceLock<Arc<Kernel>>> {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(slots.entry(key).or_default())
+    }
+
+    /// The kernel of `key`, built with `build` when no thread has built it.
+    fn get(&self, key: K, build: impl FnOnce() -> Kernel) -> Arc<Kernel> {
+        Arc::clone(self.slot(key).get_or_init(|| Arc::new(build())))
     }
 }
 
@@ -443,7 +469,7 @@ pub struct ComputeEngine {
     flash_group_sum: Kernel,
     split_reduce: Kernel,
     /// Small-M matmul kernels, compiled the first time a tile and layout run.
-    small_m: Mutex<HashMap<small_m::SmallMKey, Arc<Kernel>>>,
+    small_m: KernelCache<small_m::SmallMKey>,
     /// The device's workgroup memory in bytes, which bounds the small-M tiles.
     small_m_max_bytes: u32,
     /// The most threads a workgroup of this device can have.
@@ -488,12 +514,12 @@ pub struct ComputeEngine {
     /// Cooperative-matrix matmul kernels, when the device has them.
     coop: Option<coop::Coop>,
     /// Skinny matmul kernels, compiled the first time a tile and layout run.
-    skinny: Mutex<HashMap<skinny::SkinnyKey, Arc<Kernel>>>,
+    skinny: KernelCache<skinny::SkinnyKey>,
     /// The reference kernels of the fused products, compiled the first time they run.
     fused_ref: matmul_fused::ReferenceKernels,
     /// Grouped LoRA kernels, compiled the first time a kernel, group size and
     /// rank run.
-    lora_group: Mutex<HashMap<lora_group::Key, Arc<Kernel>>>,
+    lora_group: KernelCache<lora_group::Key>,
     /// Whether the kernels read their parameters from immediates.
     immediates: bool,
     /// The buffer bound to the RoPE table slot of a rotation without a table,
@@ -605,7 +631,7 @@ impl ComputeEngine {
             flash_attn_v2_bw_dkdv: k("flash_bwd_dk_dv"),
             flash_group_sum: k("flash_group_sum"),
             split_reduce: k("matmul_split_reduce"),
-            small_m: Mutex::new(HashMap::new()),
+            small_m: KernelCache::new(),
             small_m_max_bytes: limits.max_compute_workgroup_storage_size,
             small_m_max_threads: limits
                 .max_compute_invocations_per_workgroup
@@ -627,12 +653,23 @@ impl ComputeEngine {
                 ctx,
                 small_m::split_target(ctx.adapter.get_info().device_type),
             ),
-            skinny: Mutex::new(HashMap::new()),
-            fused_ref: Mutex::new(HashMap::new()),
-            lora_group: Mutex::new(HashMap::new()),
+            skinny: KernelCache::new(),
+            fused_ref: KernelCache::new(),
+            lora_group: KernelCache::new(),
             immediates,
             rope_stub: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Runs `work`, building every kernel the ops it calls on this thread ask
+    /// for and recording none of their dispatches, so no kernel runs and the
+    /// kernels stay built for later calls. Copies, uploads and readbacks still
+    /// happen, on data no kernel has written; the autotuner is not consulted.
+    /// Other threads are not affected. Running a run's ops once this way on
+    /// placeholder data of the run's shapes builds its kernels ahead of time,
+    /// for instance while the weights load.
+    pub fn compile_only<T>(&self, work: impl FnOnce() -> T) -> T {
+        crate::context::with_compile_only(work)
     }
 
     /// Whether the kernels read their parameters from immediates rather than
@@ -682,6 +719,10 @@ impl ComputeEngine {
         groups: (u32, u32, u32),
         tune: Option<u64>,
     ) {
+        if crate::context::compiling_only() {
+            // The kernel is built; nothing is bound or recorded.
+            return;
+        }
         let mut immediates = None;
         // A group that binds a buffer made for this dispatch alone is not
         // worth caching.

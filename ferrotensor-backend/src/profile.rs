@@ -1,6 +1,7 @@
 //! Counts of the GPU work a [`WgpuContext`](crate::WgpuContext) does:
 //! kernel dispatches, the compute passes, bind groups and uniform buffers
-//! made for them, submissions, device polls, waits, uploads and readbacks.
+//! made for them, submissions, device polls, waits, uploads and readbacks,
+//! and the compute pipelines built.
 //!
 //! The counters are relaxed atomics and always on; recording an op adds to
 //! a few of them. Take a [`GpuCounterSnapshot`] with
@@ -29,6 +30,8 @@ pub(crate) struct GpuCounters {
     pub(crate) readback_bytes: AtomicU64,
     pub(crate) gpu_wait_nanos: AtomicU64,
     pub(crate) readback_nanos: AtomicU64,
+    pub(crate) pipelines: AtomicU64,
+    pub(crate) pipeline_nanos: AtomicU64,
 }
 
 impl GpuCounters {
@@ -56,6 +59,8 @@ impl GpuCounters {
             readback_bytes: self.readback_bytes.load(Relaxed),
             gpu_wait: Duration::from_nanos(self.gpu_wait_nanos.load(Relaxed)),
             readback_time: Duration::from_nanos(self.readback_nanos.load(Relaxed)),
+            pipelines: self.pipelines.load(Relaxed),
+            pipeline_time: Duration::from_nanos(self.pipeline_nanos.load(Relaxed)),
         }
     }
 }
@@ -107,6 +112,14 @@ pub struct GpuCounterSnapshot {
     pub gpu_wait: Duration,
     /// Wall time spent in readbacks, including their wait for the GPU.
     pub readback_time: Duration,
+    /// Compute pipelines built: each kernel the first time it is needed (an
+    /// engine builds most of its own when it is made). On a first run on a
+    /// machine the driver compiles each one, which can take a large part of a
+    /// second.
+    pub pipelines: u64,
+    /// Wall time spent building those pipelines, added up over the threads
+    /// that built them.
+    pub pipeline_time: Duration,
 }
 
 impl GpuCounterSnapshot {
@@ -133,11 +146,13 @@ impl GpuCounterSnapshot {
             readback_bytes: self.readback_bytes.saturating_sub(earlier.readback_bytes),
             gpu_wait: self.gpu_wait.saturating_sub(earlier.gpu_wait),
             readback_time: self.readback_time.saturating_sub(earlier.readback_time),
+            pipelines: self.pipelines.saturating_sub(earlier.pipelines),
+            pipeline_time: self.pipeline_time.saturating_sub(earlier.pipeline_time),
         }
     }
 
     /// Every count (not the times) with its snake-case name, in report order.
-    pub fn counts(&self) -> [(&'static str, u64); 14] {
+    pub fn counts(&self) -> [(&'static str, u64); 15] {
         [
             ("dispatches", self.dispatches),
             ("compute_passes", self.compute_passes),
@@ -153,6 +168,7 @@ impl GpuCounterSnapshot {
             ("upload_bytes", self.upload_bytes),
             ("readbacks", self.readbacks),
             ("readback_bytes", self.readback_bytes),
+            ("pipelines", self.pipelines),
         ]
     }
 }
@@ -185,6 +201,8 @@ mod tests {
         counters.readback_bytes.fetch_add(64, Relaxed);
         counters.gpu_wait_nanos.fetch_add(2_500, Relaxed);
         counters.readback_nanos.fetch_add(700, Relaxed);
+        counters.pipelines.fetch_add(4, Relaxed);
+        counters.pipeline_nanos.fetch_add(9_000, Relaxed);
         let later = counters.snapshot();
 
         assert_eq!(
@@ -206,6 +224,8 @@ mod tests {
                 readback_bytes: 64,
                 gpu_wait: Duration::from_nanos(2_500),
                 readback_time: Duration::from_nanos(700),
+                pipelines: 4,
+                pipeline_time: Duration::from_nanos(9_000),
             }
         );
         assert_eq!(later.since(&later), GpuCounterSnapshot::default());
