@@ -835,7 +835,12 @@ impl ComputeEngine {
         mask: Option<&UnifiedTensor>,
         rope: Option<Rope<'_>>,
     ) {
-        let dims = AttentionDims::new(q, k);
+        let packed = packed(opts);
+        assert!(
+            !packed || rope.is_none(),
+            "a packed call takes no rotation (not yet)"
+        );
+        let dims = AttentionDims::of_call(q, k, opts);
         if let Some(table) = rope.and_then(|r| r.inv_freq) {
             assert!(
                 table.check(dims.head_dim as usize).is_ok(),
@@ -849,7 +854,10 @@ impl ComputeEngine {
         }
         // The cooperative kernels need the saved log-sum-exp.
         let shape = dims.shape();
-        let coop = saved.is_some() && self.flash_coop_routes(shape, opts, mask.is_some());
+        // A packed call keeps the scalar kernels until the cooperative ones
+        // take the packed layout.
+        let coop =
+            !packed && saved.is_some() && self.flash_coop_routes(shape, opts, mask.is_some());
         if let Some(r) = rope {
             if !coop {
                 // The other kernels see rotated copies, and what they write
@@ -995,7 +1003,13 @@ impl ComputeEngine {
             partial("Flash Bwd dV Partial"),
         );
         dkdv((&dk_part, &dv_part));
-        let elements = b * dims.seq_k * dims.kv_heads * dims.head_dim;
+        // Packed, the key rows are the lengths' sum, which the kernel reads
+        // from the lengths binding.
+        let key_rows = match opts.lengths.filter(SeqLengths::is_packed) {
+            Some(l) => l.get().iter().sum::<u32>(),
+            None => b * dims.seq_k,
+        };
+        let elements = key_rows * dims.kv_heads * dims.head_dim;
         self.run(
             ctx,
             &self.flash_group_sum,
@@ -1003,6 +1017,7 @@ impl ComputeEngine {
                 (6, grad_k.buffer()),
                 (7, grad_v.buffer()),
                 (8, &params),
+                (9, mask_buf),
                 (11, &dk_part),
                 (12, &dv_part),
             ],
@@ -1301,7 +1316,7 @@ impl SeqLengths {
     /// `i` of sequence `b` at the sum of the lengths before `b` plus `i`), so
     /// no padding is stored at all. The kernels attend as over the padded
     /// batch, and a packed call's real rows get the bits of the padded call
-    /// with these lengths. Only the scalar forward kernel takes it so far.
+    /// with these lengths. Only the scalar kernels take it so far.
     #[must_use]
     pub fn packed(mut self) -> Self {
         self.packed = true;

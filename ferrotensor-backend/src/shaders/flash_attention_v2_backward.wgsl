@@ -44,7 +44,7 @@ struct FlashBwdParams {
     dropout_prob: f32,
     seed: u32,
     causal: u32,
-    has_mask: u32,       // 1: an additive mask; 2: the sequences' lengths (see fab2_len)
+    has_mask: u32,       // 1: an additive mask; 2: the sequences' lengths (see fab2_len); 3: 2, packed (see fab2_first)
     causal_offset: u32,
     mask_stride_b: u32,
     mask_stride_h: u32,
@@ -71,8 +71,44 @@ struct FlashBwdParams {
 // binding holds each sequence's real length (as f32) in place of a mask.
 fn fab2_len(b: u32) -> u32 {
     let seq = fab2_params.seq_q;
-    if (fab2_params.has_mask != 2u) { return seq; }
+    if (fab2_params.has_mask != 2u && fab2_params.has_mask != 3u) { return seq; }
     return min(u32(fab2_mask[b]), seq);
+}
+
+// With has_mask 3, q, k, v, out, dO and the gradients hold the real rows only,
+// one sequence after another: row i of sequence b is row fab2_first(b) + i.
+// The stats keep the padded [batch, heads, seq_q] layout.
+fn fab2_packed() -> bool {
+    return fab2_params.has_mask == 3u;
+}
+
+fn fab2_first(b: u32) -> u32 {
+    var first = 0u;
+    for (var c = 0u; c < b; c++) { first += fab2_len(c); }
+    return first;
+}
+
+// The first row of the workgroup's sequence in the query-side tensors and in
+// the key-side ones, and its length; fab2_begin sets them.
+var<private> fab2_q0: u32;
+var<private> fab2_k0: u32;
+var<private> fab2_n: u32;
+
+fn fab2_begin(b: u32) {
+    let p = fab2_params;
+    fab2_n = fab2_len(b);
+    fab2_q0 = b * p.seq_q;
+    fab2_k0 = b * p.seq_k;
+    if (fab2_packed()) {
+        fab2_q0 = fab2_first(b);
+        fab2_k0 = fab2_q0;
+    }
+}
+
+// Whether row i of the workgroup's sequence is stored: every row padded, the
+// real rows only packed (a packed row past the length is the next sequence's).
+fn fab2_held(i: u32) -> bool {
+    return !fab2_packed() || i < fab2_n;
 }
 
 const FAB_MASKED: f32 = -1.0e30;
@@ -164,14 +200,15 @@ fn fab2_mask_at(b: u32, h: u32, qi: u32, kj: u32) -> f32 {
     return fab2_mask[b * p.mask_stride_b + h * p.mask_stride_h + qi * p.mask_stride_q + kj * p.mask_stride_k];
 }
 
+// Offsets in the workgroup's sequence (fab2_begin), which `b` names.
 fn fab2_q_off(b: u32, qi: u32, h: u32) -> u32 {
     let p = fab2_params;
-    return ((b * p.seq_q + qi) * p.num_heads + h) * p.head_dim;
+    return ((fab2_q0 + qi) * p.num_heads + h) * p.head_dim;
 }
 
 fn fab2_kv_off(b: u32, kj: u32, kvh: u32) -> u32 {
     let p = fab2_params;
-    return ((b * p.seq_k + kj) * p.num_kv_heads + kvh) * p.head_dim;
+    return ((fab2_k0 + kj) * p.num_kv_heads + kvh) * p.head_dim;
 }
 
 fn fab2_row(b: u32, h: u32, qi: u32) -> u32 {
@@ -200,7 +237,7 @@ fn fab2_load_kv(lid: u32, nthreads: u32, b: u32, kvh: u32, k0: u32, d4: u32) {
         let c = i % d4;
         var kv = vec4<f32>(0.0);
         var vv = vec4<f32>(0.0);
-        if (k0 + r < fab2_params.seq_k) {
+        if (k0 + r < fab2_params.seq_k && fab2_held(k0 + r)) {
             let base = fab2_kv_off(b, k0 + r, kvh);
             kv = fab2_ld4_k(base, c);
             vv = fab2_ld4_v(base, c);
@@ -241,11 +278,13 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
     let q0 = wg.y * FAB_ROWS;
     let qi = q0 + row;
     let valid = qi < p.seq_q;
+    fab2_begin(b);
+    let held = valid && fab2_held(qi);
     let q_off = fab2_q_off(b, qi, h);
     // A tile of padding rows has a zero dQ and reads no key.
     let len = fab2_len(b);
     if (q0 >= len) {
-        if (valid) {
+        if (held) {
             for (var i = 0u; i < n_sl; i++) {
                 let d = (lane + i * FAB_TPR) * 4u;
                 fab2_dq[q_off + d] = 0.0;
@@ -265,7 +304,7 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
         dq_acc[i] = vec4<f32>(0.0);
         q_reg[i] = vec4<f32>(0.0);
         do_reg[i] = vec4<f32>(0.0);
-        if (valid && i < n_sl) {
+        if (held && i < n_sl) {
             let c = lane + i * FAB_TPR;
             q_reg[i] = fab2_ld4_q(q_off, c) * p.scale;
             do_reg[i] = fab2_ld4_do(q_off, c);
@@ -360,6 +399,7 @@ fn flash_bwd_dq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id
     if (valid) {
         if (lane == 0u) { fab2_stats[fab2_row(b, h, qi)] = vec2<f32>(delta, lse); }
         for (var i = 0u; i < n_sl; i++) {
+            if (!held) { break; }
             let d = (lane + i * FAB_TPR) * 4u;
             // A padding row of the tile that holds the sequence's end: zero, like the rows past it.
             let v = select(vec4<f32>(0.0), dq_acc[i], qi < len);
@@ -387,17 +427,19 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
     let k0 = wg.y * FAB_ROWS;
     let kj = k0 + row;
     let valid = kj < p.seq_k;
+    fab2_begin(b);
+    let held = valid && fab2_held(kj);
     let kv_off = fab2_kv_off(b, kj, kvh);
     // Where this head's dK and dV go: the KV head's own row, or a per-query-head partial.
     var out_off = kv_off;
-    if (p.dkv_direct == 0u) { out_off = ((b * p.seq_k + kj) * p.num_heads + h) * p.head_dim; }
+    if (p.dkv_direct == 0u) { out_off = ((fab2_k0 + kj) * p.num_heads + h) * p.head_dim; }
     let k1 = min(k0 + FAB_ROWS, p.seq_k) - 1u;
     // Only padding queries see a padding key, and their output gradient is
     // zero, so its dK and dV are zero.
     // (Lengths come only with as many keys as queries.)
     let len = fab2_len(b);
     if (len < p.seq_q && k0 >= len) {
-        if (valid) {
+        if (held) {
             for (var i = 0u; i < n_sl; i++) {
                 let d = (lane + i * FAB_TPR) * 4u;
                 fab2_dk[out_off + d] = 0.0;
@@ -419,7 +461,7 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
         dv_acc[i] = vec4<f32>(0.0);
         k_reg[i] = vec4<f32>(0.0);
         v_reg[i] = vec4<f32>(0.0);
-        if (valid && i < n_sl) {
+        if (held && i < n_sl) {
             let c = lane + i * FAB_TPR;
             k_reg[i] = fab2_ld4_k(kv_off, c) * p.scale;
             v_reg[i] = fab2_ld4_v(kv_off, c);
@@ -451,7 +493,7 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
             let c = i % d4;
             var qv = vec4<f32>(0.0);
             var dv = vec4<f32>(0.0);
-            if (qt + r < p.seq_q) {
+            if (qt + r < p.seq_q && fab2_held(qt + r)) {
                 let base = fab2_q_off(b, qt + r, h);
                 qv = fab2_ld4_q(base, c);
                 dv = fab2_ld4_do(base, c);
@@ -499,7 +541,7 @@ fn flash_bwd_dk_dv(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
         workgroupBarrier();
     }
 
-    if (valid) {
+    if (held) {
         for (var i = 0u; i < n_sl; i++) {
             let d = (lane + i * FAB_TPR) * 4u;
             let gk = dk_acc[i];
@@ -524,7 +566,9 @@ fn flash_group_sum(
     let p = fab2_params;
     // Grids wider than 65535 workgroups spill into y.
     let i = gid.y * groups.x * 256u + gid.x;
-    if (i >= p.batch_size * p.seq_k * p.num_kv_heads * p.head_dim) { return; }
+    var rows = p.batch_size * p.seq_k;
+    if (fab2_packed()) { rows = fab2_first(p.batch_size); }
+    if (i >= rows * p.num_kv_heads * p.head_dim) { return; }
     let group = p.num_heads / p.num_kv_heads;
     let d = i % p.head_dim;
     // (batch * seq_k + key) * num_kv_heads + kv head: its query heads are the next `group` rows.

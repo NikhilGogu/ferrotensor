@@ -2065,12 +2065,13 @@ fn rope_into_a_new_buffer_matches_in_place_and_keeps_the_input() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
-fn a_packed_forward_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
+fn a_packed_call_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
     let (_lock, g) = gpu();
     // Shapes that stay on the scalar kernels on every device, the only ones
     // that take the packed layout so far: head_dim 40, and 24 rows (under the
     // cooperative kernels' 32). Sequence ends inside a tile, at the longest
-    // length and after one row.
+    // length and after one row; 2/2 heads write dK and dV directly, 4/2 heads
+    // through the per-query-head partials.
     for (seq, lens, heads, kv_heads, head_dim) in [
         (40usize, vec![17u32, 40, 1], 2usize, 2usize, 40usize),
         (24, vec![17, 24, 1, 9], 4, 2, 64),
@@ -2078,9 +2079,15 @@ fn a_packed_forward_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
         let batch = lens.len();
         let rows: usize = lens.iter().map(|&l| l as usize).sum();
         let seed = (heads * 100 + head_dim) as u64;
-        let q = rand_vec(batch * seq * heads * head_dim, seed);
-        let k = rand_vec(batch * seq * kv_heads * head_dim, seed + 1);
-        let v = rand_vec(batch * seq * kv_heads * head_dim, seed + 2);
+        let (qw, kw) = (heads * head_dim, kv_heads * head_dim);
+        let q = rand_vec(batch * seq * qw, seed);
+        let k = rand_vec(batch * seq * kw, seed + 1);
+        let v = rand_vec(batch * seq * kw, seed + 2);
+        // A packed batch's gather leaves the padding's output gradient at zero.
+        let mut grad = rand_vec(batch * seq * qw, seed + 3);
+        for (s, &l) in lens.iter().enumerate() {
+            grad[(s * seq + l as usize) * qw..(s + 1) * seq * qw].fill(0.0);
+        }
         let lengths = SeqLengths::new(&lens);
         assert!(lengths.is_some());
         let opts = AttentionOptions {
@@ -2088,17 +2095,36 @@ fn a_packed_forward_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
             lengths,
             ..AttentionOptions::default()
         };
-        let out = UnifiedTensor::empty(&g.ctx, &[batch, seq, heads, head_dim]);
-        let stats = UnifiedTensor::empty(&g.ctx, &[batch, heads, seq, 2]);
-        g.engine.flash_attention_v2_with_stats(
-            &g.ctx,
-            &upload(&q, &[batch, seq, heads, head_dim]),
-            &upload(&k, &[batch, seq, kv_heads, head_dim]),
-            &upload(&v, &[batch, seq, kv_heads, head_dim]),
-            &out,
-            &stats,
+        // Forward with stats, then backward: [out, dq, dk, dv] and the stats.
+        let run = |data: [&[f32]; 4], shapes: [&[usize]; 2], opts: &AttentionOptions| {
+            let [qs, ks] = shapes;
+            let (qt, kt, vt) = (
+                upload(data[0], qs),
+                upload(data[1], ks),
+                upload(data[2], ks),
+            );
+            let out = UnifiedTensor::empty(&g.ctx, qs);
+            let stats = UnifiedTensor::empty(&g.ctx, &[batch, heads, seq, 2]);
+            g.engine
+                .flash_attention_v2_with_stats(&g.ctx, &qt, &kt, &vt, &out, &stats, opts, None);
+            let (dq, dk, dv) = (
+                UnifiedTensor::empty(&g.ctx, qs),
+                UnifiedTensor::empty(&g.ctx, ks),
+                UnifiedTensor::empty(&g.ctx, ks),
+            );
+            let go = upload(data[3], qs);
+            g.engine.flash_attention_v2_backward_with_stats(
+                &g.ctx, &qt, &kt, &vt, &out, &go, &dq, &dk, &dv, &stats, opts, None,
+            );
+            ([read(&out), read(&dq), read(&dk), read(&dv)], read(&stats))
+        };
+        let (padded, padded_stats) = run(
+            [&q, &k, &v, &grad],
+            [
+                &[batch, seq, heads, head_dim],
+                &[batch, seq, kv_heads, head_dim],
+            ],
             &opts,
-            None,
         );
         // The real rows only, one sequence after another.
         let pack = |x: &[f32], width: usize| -> Vec<f32> {
@@ -2107,43 +2133,45 @@ fn a_packed_forward_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
                 .flat_map(|(s, &l)| x[s * seq * width..(s * seq + l as usize) * width].to_vec())
                 .collect()
         };
-        let packed_out = UnifiedTensor::empty(&g.ctx, &[rows, heads, head_dim]);
-        let packed_stats = UnifiedTensor::empty(&g.ctx, &[batch, heads, seq, 2]);
-        g.engine.flash_attention_v2_with_stats(
-            &g.ctx,
-            &upload(&pack(&q, heads * head_dim), &[rows, heads, head_dim]),
-            &upload(&pack(&k, kv_heads * head_dim), &[rows, kv_heads, head_dim]),
-            &upload(&pack(&v, kv_heads * head_dim), &[rows, kv_heads, head_dim]),
-            &packed_out,
-            &packed_stats,
+        let (packed, packed_stats) = run(
+            [
+                &pack(&q, qw),
+                &pack(&k, kw),
+                &pack(&v, kw),
+                &pack(&grad, qw),
+            ],
+            [&[rows, heads, head_dim], &[rows, kv_heads, head_dim]],
             &AttentionOptions {
                 lengths: lengths.map(SeqLengths::packed),
                 ..opts
             },
-            None,
         );
         let what = format!("{heads} heads, head_dim {head_dim}, lengths {lens:?}");
-        assert_eq!(
-            bits(&read(&packed_out)),
-            bits(&pack(&read(&out), heads * head_dim)),
-            "output, {what}"
-        );
-        // The log-sum-exp of every real row (slot 1 of each row's pair).
-        let lse = |st: &[f32]| -> Vec<f32> {
+        for (n, (name, width)) in [("out", qw), ("dq", qw), ("dk", kw), ("dv", kw)]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                bits(&packed[n]),
+                bits(&pack(&padded[n], *width)),
+                "{name}, {what}"
+            );
+        }
+        // The log-sum-exp and Delta of every real row.
+        let real_stats = |st: &[f32]| -> Vec<f32> {
             let mut v = Vec::new();
             for (b, &l) in lens.iter().enumerate() {
                 for h in 0..heads {
-                    for i in 0..l as usize {
-                        v.push(st[2 * ((b * heads + h) * seq + i) + 1]);
-                    }
+                    let first = 2 * ((b * heads + h) * seq);
+                    v.extend_from_slice(&st[first..first + 2 * l as usize]);
                 }
             }
             v
         };
         assert_eq!(
-            bits(&lse(&read(&packed_stats))),
-            bits(&lse(&read(&stats))),
-            "log-sum-exp, {what}"
+            bits(&real_stats(&packed_stats)),
+            bits(&real_stats(&padded_stats)),
+            "stats, {what}"
         );
     }
 }
