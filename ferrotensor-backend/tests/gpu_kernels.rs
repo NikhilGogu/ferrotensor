@@ -2065,6 +2065,91 @@ fn rope_into_a_new_buffer_matches_in_place_and_keeps_the_input() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn a_packed_forward_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
+    let (_lock, g) = gpu();
+    // Shapes that stay on the scalar kernels on every device, the only ones
+    // that take the packed layout so far: head_dim 40, and 24 rows (under the
+    // cooperative kernels' 32). Sequence ends inside a tile, at the longest
+    // length and after one row.
+    for (seq, lens, heads, kv_heads, head_dim) in [
+        (40usize, vec![17u32, 40, 1], 2usize, 2usize, 40usize),
+        (24, vec![17, 24, 1, 9], 4, 2, 64),
+    ] {
+        let batch = lens.len();
+        let rows: usize = lens.iter().map(|&l| l as usize).sum();
+        let seed = (heads * 100 + head_dim) as u64;
+        let q = rand_vec(batch * seq * heads * head_dim, seed);
+        let k = rand_vec(batch * seq * kv_heads * head_dim, seed + 1);
+        let v = rand_vec(batch * seq * kv_heads * head_dim, seed + 2);
+        let lengths = SeqLengths::new(&lens);
+        assert!(lengths.is_some());
+        let opts = AttentionOptions {
+            causal: true,
+            lengths,
+            ..AttentionOptions::default()
+        };
+        let out = UnifiedTensor::empty(&g.ctx, &[batch, seq, heads, head_dim]);
+        let stats = UnifiedTensor::empty(&g.ctx, &[batch, heads, seq, 2]);
+        g.engine.flash_attention_v2_with_stats(
+            &g.ctx,
+            &upload(&q, &[batch, seq, heads, head_dim]),
+            &upload(&k, &[batch, seq, kv_heads, head_dim]),
+            &upload(&v, &[batch, seq, kv_heads, head_dim]),
+            &out,
+            &stats,
+            &opts,
+            None,
+        );
+        // The real rows only, one sequence after another.
+        let pack = |x: &[f32], width: usize| -> Vec<f32> {
+            lens.iter()
+                .enumerate()
+                .flat_map(|(s, &l)| x[s * seq * width..(s * seq + l as usize) * width].to_vec())
+                .collect()
+        };
+        let packed_out = UnifiedTensor::empty(&g.ctx, &[rows, heads, head_dim]);
+        let packed_stats = UnifiedTensor::empty(&g.ctx, &[batch, heads, seq, 2]);
+        g.engine.flash_attention_v2_with_stats(
+            &g.ctx,
+            &upload(&pack(&q, heads * head_dim), &[rows, heads, head_dim]),
+            &upload(&pack(&k, kv_heads * head_dim), &[rows, kv_heads, head_dim]),
+            &upload(&pack(&v, kv_heads * head_dim), &[rows, kv_heads, head_dim]),
+            &packed_out,
+            &packed_stats,
+            &AttentionOptions {
+                lengths: lengths.map(SeqLengths::packed),
+                ..opts
+            },
+            None,
+        );
+        let what = format!("{heads} heads, head_dim {head_dim}, lengths {lens:?}");
+        assert_eq!(
+            bits(&read(&packed_out)),
+            bits(&pack(&read(&out), heads * head_dim)),
+            "output, {what}"
+        );
+        // The log-sum-exp of every real row (slot 1 of each row's pair).
+        let lse = |st: &[f32]| -> Vec<f32> {
+            let mut v = Vec::new();
+            for (b, &l) in lens.iter().enumerate() {
+                for h in 0..heads {
+                    for i in 0..l as usize {
+                        v.push(st[2 * ((b * heads + h) * seq + i) + 1]);
+                    }
+                }
+            }
+            v
+        };
+        assert_eq!(
+            bits(&lse(&read(&packed_stats))),
+            bits(&lse(&read(&stats))),
+            "log-sum-exp, {what}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn flash_attention_with_lengths_skips_the_padding_and_keeps_the_real_rows_bit_for_bit() {
     let (_lock, g) = gpu();
     // Sequence ends inside a tile, at a tile edge (40 is the whole length) and after one row.

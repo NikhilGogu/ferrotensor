@@ -48,7 +48,7 @@ struct FlashV2Params {
     num_kv_heads: u32,
     dropout_prob: f32,
     seed_val: u32,
-    has_mask: u32,       // 1: an additive mask; 2: the sequences' lengths (see fa_len)
+    has_mask: u32,       // 1: an additive mask; 2: the sequences' lengths (see fa_len); 3: 2, packed (see fa_first)
     causal_offset: u32,
     // Mask strides; 0 broadcasts that dimension.
     mask_stride_b: u32,
@@ -66,12 +66,25 @@ struct FlashV2Params {
 @group(0) @binding(6) var<storage, read_write> flash_v2_stats: array<f32>;
 
 // Rows [0, fa_len(b)) of sequence b are real and the rest are padding. With
-// has_mask 2 the mask binding holds each sequence's real length (as f32) in
-// place of a mask.
+// has_mask 2 or 3 the mask binding holds each sequence's real length (as f32)
+// in place of a mask.
 fn fa_len(b: u32) -> u32 {
     let seq = flash_v2_params.seq_q;
-    if (flash_v2_params.has_mask != 2u) { return seq; }
+    if (flash_v2_params.has_mask != 2u && flash_v2_params.has_mask != 3u) { return seq; }
     return min(u32(flash_v2_mask[b]), seq);
+}
+
+// With has_mask 3, q, k, v and out hold the real rows only, one sequence after
+// another: row i of sequence b is row fa_first(b) + i. The stats keep the
+// padded [batch, heads, seq_q] layout.
+fn fa_packed() -> bool {
+    return flash_v2_params.has_mask == 3u;
+}
+
+fn fa_first(b: u32) -> u32 {
+    var first = 0u;
+    for (var c = 0u; c < b; c++) { first += fa_len(c); }
+    return first;
 }
 
 // Simple 3D hash for dropout RNG. Shared with the backward kernels, which
@@ -174,14 +187,26 @@ fn flash_attention_v2_metal(
 
     var q_reg: array<vec4<f32>, 4>;
     var acc: array<vec4<f32>, 4>;
-    let q_base = ((batch_idx * p.seq_q + q_idx) * p.num_heads + head_idx) * d_len;
-    // A tile of padding rows writes zeros and reads no key.
     let len = fa_len(batch_idx);
+    // The first row of the sequence in q and out, and in k and v.
+    var q_row0 = batch_idx * p.seq_q;
+    var k_row0 = batch_idx * p.seq_k;
+    if (fa_packed()) {
+        q_row0 = fa_first(batch_idx);
+        k_row0 = q_row0;
+    }
+    // Packed, a row past the length belongs to the next sequence: it is
+    // neither loaded nor stored.
+    let held = valid && (!fa_packed() || q_idx < len);
+    let q_base = ((q_row0 + q_idx) * p.num_heads + head_idx) * d_len;
+    // A tile of padding rows writes zeros and reads no key.
     if (q_start >= len) {
         if (valid) {
             if (p.write_stats == 1u && lane == 0u) {
                 flash_v2_stats[2u * ((batch_idx * p.num_heads + head_idx) * p.seq_q + q_idx) + 1u] = 0.0;
             }
+        }
+        if (held) {
             for (var i = 0u; i < n_sl; i++) {
                 let d = (lane + i * FA_TPR) * 4u;
                 flash_v2_out[q_base + d] = 0.0;
@@ -195,7 +220,7 @@ fn flash_attention_v2_metal(
     for (var i = 0u; i < FA_SLICES; i++) {
         acc[i] = vec4<f32>(0.0);
         q_reg[i] = vec4<f32>(0.0);
-        if (valid && i < n_sl) { q_reg[i] = fa_ld4(0u, q_base, lane + i * FA_TPR, d_len) * p.scale; }
+        if (held && i < n_sl) { q_reg[i] = fa_ld4(0u, q_base, lane + i * FA_TPR, d_len) * p.scale; }
     }
 
     var m_run = FA_MASKED; // running max
@@ -225,8 +250,8 @@ fn flash_attention_v2_metal(
             let kp = k_start + r;
             var kv = vec4<f32>(0.0);
             var vv = vec4<f32>(0.0);
-            if (kp < p.seq_k) {
-                let base = ((batch_idx * p.seq_k + kp) * p.num_kv_heads + kv_head_idx) * d_len;
+            if (kp < p.seq_k && (!fa_packed() || kp < len)) {
+                let base = ((k_row0 + kp) * p.num_kv_heads + kv_head_idx) * d_len;
                 kv = fa_ld4(1u, base, c, d_len);
                 vv = fa_ld4(2u, base, c, d_len);
             }
@@ -300,6 +325,7 @@ fn flash_attention_v2_metal(
             flash_v2_stats[2u * (bh * p.seq_q + q_idx) + 1u] = select(0.0, lse, q_idx < len);
         }
         for (var i = 0u; i < n_sl; i++) {
+            if (!held) { break; }
             let o = select(vec4<f32>(0.0), acc[i] * inv, q_idx < len);
             let d = (lane + i * FA_TPR) * 4u;
             flash_v2_out[q_base + d] = o.x;

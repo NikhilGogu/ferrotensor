@@ -505,11 +505,16 @@ impl ComputeEngine {
         mask: Option<&UnifiedTensor>,
         rope: Option<Rope<'_>>,
     ) {
+        let packed = packed(opts);
+        assert!(
+            !packed || (k.dtype != DType::FP16 && v.dtype != DType::FP16 && rope.is_none()),
+            "a packed call takes f32 keys and values and no rotation (not yet)"
+        );
         if k.dtype == DType::FP16 || v.dtype == DType::FP16 {
             self.attention_over_f16_cache(ctx, [q, k, v, out], stats, opts, (mask, rope));
             return;
         }
-        let dims = AttentionDims::new(q, k);
+        let dims = AttentionDims::of_call(q, k, opts);
         if let Some(table) = rope.and_then(|r| r.inv_freq) {
             assert!(
                 table.check(dims.head_dim as usize).is_ok(),
@@ -534,6 +539,7 @@ impl ComputeEngine {
         // runs split over the keys when the split kernels can take it; the
         // kernels below stay for everything else.
         if dims.seq_q == 1
+            && !packed
             && stats.is_none()
             && mask.is_none()
             && rope.is_none()
@@ -577,7 +583,7 @@ impl ComputeEngine {
         // the other gives each query 8 of its 128 threads and leaves 120 idle.
         // Only the many-query kernel writes stats, so a one-query training
         // call takes it and decoding is unchanged.
-        if dims.seq_q == 1 && stats.is_none() {
+        if dims.seq_q == 1 && stats.is_none() && !packed {
             self.run(
                 ctx,
                 &self.flash_attn_decode,
@@ -602,7 +608,9 @@ impl ComputeEngine {
             }
         };
         let shape = dims.shape();
-        if self.flash_coop_routes(shape, opts, mask.is_some()) {
+        // A packed call keeps the scalar kernel until the cooperative kernels
+        // take the packed layout.
+        if !packed && self.flash_coop_routes(shape, opts, mask.is_some()) {
             let lens = (&params, rope, mask_buf);
             self.flash_coop_forward(ctx, shape, [q, k, v, out], stats_buf, lens);
             return;
@@ -1034,6 +1042,42 @@ fn widen_or_panic(
 }
 
 impl AttentionDims {
+    /// The shapes of a call: [`new`](Self::new), or for a packed call
+    /// ([`SeqLengths::packed`]) `[rows, heads, head_dim]` tensors whose rows
+    /// are the lengths' sum, as a batch of the lengths' count padded to the
+    /// longest.
+    fn of_call(q: &UnifiedTensor, k: &UnifiedTensor, opts: &AttentionOptions) -> Self {
+        let Some(l) = opts.lengths.filter(SeqLengths::is_packed) else {
+            return Self::new(q, k);
+        };
+        assert_eq!(
+            q.shape.len(),
+            3,
+            "a packed q must be [rows, heads, head_dim]"
+        );
+        assert_eq!(
+            k.shape.len(),
+            3,
+            "a packed k must be [rows, kv_heads, head_dim]"
+        );
+        let rows: usize = l.get().iter().map(|&n| n as usize).sum();
+        assert!(
+            q.shape[0] == rows && k.shape[0] == rows,
+            "a packed call holds the lengths' {rows} rows, not {} and {}",
+            q.shape[0],
+            k.shape[0]
+        );
+        let seq = l.get().iter().copied().max().unwrap_or(0);
+        Self::checked(Self {
+            batch: l.get().len() as u32,
+            seq_q: seq,
+            seq_k: seq,
+            heads: q.shape[1] as u32,
+            head_dim: q.shape[2] as u32,
+            kv_heads: k.shape[1] as u32,
+        })
+    }
+
     fn new(q: &UnifiedTensor, k: &UnifiedTensor) -> Self {
         assert_eq!(q.shape.len(), 4, "q must be [batch, seq, heads, head_dim]");
         assert_eq!(
@@ -1049,6 +1093,11 @@ impl AttentionDims {
             seq_k: k.shape[1] as u32,
             kv_heads: k.shape[2] as u32,
         };
+        Self::checked(dims)
+    }
+
+    /// `dims`, after the limits every call shares.
+    fn checked(dims: Self) -> Self {
         assert!(
             dims.head_dim <= 128,
             "flash attention supports head_dim <= 128, got {}",
@@ -1098,7 +1147,11 @@ impl AttentionDims {
         (write_stats, rope, lengths): (bool, bool, bool),
     ) -> Params {
         let (has_mask, s) = mask_strides(mask);
-        let has_mask = if lengths { 2 } else { has_mask };
+        let has_mask = match (lengths, packed(opts)) {
+            (true, true) => 3,
+            (true, false) => 2,
+            (false, _) => has_mask,
+        };
         let params: [u32; 20] = [
             self.batch,
             self.heads,
@@ -1134,6 +1187,10 @@ impl AttentionDims {
             && opts.window == 0
             && self.seq_q == self.seq_k
             && l.get().len() == self.batch as usize;
+        assert!(
+            applies || !l.is_packed(),
+            "a packed call needs causal attention with no offset, window or mask"
+        );
         applies.then(|| l.get().iter().map(|&n| n as f32).collect())
     }
 
@@ -1146,7 +1203,11 @@ impl AttentionDims {
         (lse_saved, dkv_direct, rope, lengths): (bool, bool, bool, bool),
     ) -> Params {
         let (has_mask, s) = mask_strides(mask);
-        let has_mask = if lengths { 2 } else { has_mask };
+        let has_mask = match (lengths, packed(opts)) {
+            (true, true) => 3,
+            (true, false) => 2,
+            (false, _) => has_mask,
+        };
         let params: [u32; 20] = [
             self.batch,
             self.heads,
@@ -1211,6 +1272,7 @@ pub struct AttentionOptions {
 pub struct SeqLengths {
     lens: [u32; SeqLengths::MAX],
     count: usize,
+    packed: bool,
 }
 
 impl SeqLengths {
@@ -1225,12 +1287,30 @@ impl SeqLengths {
         Some(Self {
             lens: all,
             count: lens.len(),
+            packed: false,
         })
     }
 
     /// One length per sequence.
     pub fn get(&self) -> &[u32] {
         &self.lens[..self.count]
+    }
+
+    /// These lengths for a packed call: q, k, v and the output hold the real
+    /// rows only, one sequence after another (`[rows, heads, head_dim]`, row
+    /// `i` of sequence `b` at the sum of the lengths before `b` plus `i`), so
+    /// no padding is stored at all. The kernels attend as over the padded
+    /// batch, and a packed call's real rows get the bits of the padded call
+    /// with these lengths. Only the scalar forward kernel takes it so far.
+    #[must_use]
+    pub fn packed(mut self) -> Self {
+        self.packed = true;
+        self
+    }
+
+    /// Whether these lengths are for a packed call (see [`packed`](Self::packed)).
+    pub fn is_packed(&self) -> bool {
+        self.packed
     }
 
     /// The lengths of `batch` sequences of `seq` rows padded on the right,
@@ -1252,6 +1332,11 @@ impl SeqLengths {
         }
         Self::new(&lens[..batch])
     }
+}
+
+/// Whether `opts` asks for a packed call (see [`SeqLengths::packed`]).
+fn packed(opts: &AttentionOptions) -> bool {
+    opts.lengths.is_some_and(|l| l.is_packed())
 }
 
 /// Broadcast strides `[b, h, q, k]` for an additive attention mask of shape
