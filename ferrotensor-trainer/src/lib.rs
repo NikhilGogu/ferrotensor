@@ -559,6 +559,30 @@ impl Trainer {
         empty_stats: bool,
         train_params: &[Tensor],
     ) -> Result<(), TrainError> {
+        self.loss_and_backward(out, labels, sequences, empty_stats, train_params)?;
+        self.step_in_accum += sequences;
+        if self.step_in_accum >= self.grad_accum_steps {
+            self.step_in_accum = 0;
+            self.read_pending_losses();
+            let mut stats = self.deferred.pop().map_or(EMPTY_STATS, |d| d.stats);
+            let applied = self.apply_gradients(train_params, &mut stats);
+            self.optimizer.zero_grad(train_params);
+            self.deferred.push(DeferredStats { stats, rows: None });
+            applied?;
+        }
+        Ok(())
+    }
+
+    /// The loss and the backward pass of [`loss_and_step`](Self::loss_and_step),
+    /// without the optimizer step.
+    fn loss_and_backward(
+        &mut self,
+        out: &HeadOut,
+        labels: Labels<'_>,
+        sequences: usize,
+        empty_stats: bool,
+        train_params: &[Tensor],
+    ) -> Result<(), TrainError> {
         if let HeadOut::Logits(logits) = out {
             memory::tag_loss(logits);
         }
@@ -656,17 +680,6 @@ impl Trainer {
             });
         }
         drop(tag);
-
-        self.step_in_accum += sequences;
-        if self.step_in_accum >= self.grad_accum_steps {
-            self.step_in_accum = 0;
-            self.read_pending_losses();
-            let mut stats = self.deferred.pop().map_or(EMPTY_STATS, |d| d.stats);
-            let applied = self.apply_gradients(train_params, &mut stats);
-            self.optimizer.zero_grad(train_params);
-            self.deferred.push(DeferredStats { stats, rows: None });
-            applied?;
-        }
         Ok(())
     }
 
@@ -858,6 +871,51 @@ impl Trainer {
         self.stall_guard.record(false, loss_not_finite)
     }
 
+    /// Builds ahead of time the kernels that training on `batch` asks for,
+    /// so that its first optimizer step builds none: the forward and backward
+    /// passes of [`train_batch`](Self::train_batch) over the batch, inside
+    /// [`ComputeEngine::compile_only`], which runs nothing on the GPU and
+    /// builds the kernels on the cores when it ends. No optimizer step is
+    /// taken, and the pass's stats, losses and gradients are dropped, so call
+    /// it before training starts. A model that trains one sequence at a time,
+    /// or a batch with fewer than two supervised sequences, runs no pass.
+    ///
+    /// # Errors
+    ///
+    /// As [`train_batch`](Self::train_batch).
+    pub fn build_kernels_for(
+        &mut self,
+        batch: &Batch,
+        train_params: &[Tensor],
+    ) -> Result<(), TrainError> {
+        let seqs = supervised_sequences(batch);
+        if !self.model.supports_batching() || seqs.len() < 2 {
+            return Ok(());
+        }
+        // The chunks of `train_batch` at the start of an accumulation window.
+        let room = self
+            .grad_accum_steps
+            .saturating_sub(self.step_in_accum)
+            .max(1);
+        let kept = (
+            self.deferred.len(),
+            self.pending_rows.len(),
+            self.backward_mark.take(),
+        );
+        let (engine, ctx) = (Arc::clone(&self.engine), Arc::clone(&self.ctx));
+        let pass = engine.compile_only(&ctx, || {
+            for chunk in seqs.chunks(room) {
+                self.train_chunk(chunk, train_params, false)?;
+            }
+            Ok(())
+        });
+        self.deferred.truncate(kept.0);
+        self.pending_rows.truncate(kept.1);
+        self.backward_mark = kept.2;
+        self.optimizer.zero_grad(train_params);
+        pass
+    }
+
     /// Train on every sequence of `batch`. Sequences without supervised
     /// tokens are skipped. Returns one [`StepStats`] per trained sequence.
     ///
@@ -872,27 +930,7 @@ impl Trainer {
         batch: &Batch,
         train_params: &[Tensor],
     ) -> Result<Vec<StepStats>, TrainError> {
-        let mut seqs: Vec<(&[u32], &[u32], &[u8])> = Vec::with_capacity(batch.batch_size);
-        for (((input_ids, target_ids), attn), loss_mask) in batch
-            .padded_input_ids
-            .iter()
-            .zip(&batch.padded_target_ids)
-            .zip(&batch.attention_mask)
-            .zip(&batch.loss_masks)
-        {
-            let valid_len = attn.iter().take_while(|&&flag| flag == 1).count();
-            let input_ids = &input_ids[..valid_len];
-            let target_ids = &target_ids[..valid_len];
-            let loss_mask = &loss_mask[..valid_len];
-            if input_ids.len() < 2 || target_ids.is_empty() {
-                continue;
-            }
-            if loss_mask.iter().all(|&m| m == 0) {
-                continue;
-            }
-            seqs.push((input_ids, target_ids, loss_mask));
-        }
-
+        let seqs = supervised_sequences(batch);
         if !self.model.supports_batching() || seqs.len() < 2 {
             for (input_ids, target_ids, loss_mask) in seqs {
                 self.train_sequence(input_ids, target_ids, Some(loss_mask), train_params)?;
@@ -908,7 +946,7 @@ impl Trainer {
                 .saturating_sub(self.step_in_accum)
                 .max(1);
             let (chunk, tail) = rest.split_at(room.min(rest.len()));
-            self.train_chunk(chunk, train_params)?;
+            self.train_chunk(chunk, train_params, true)?;
             rest = tail;
         }
         Ok(self.take_read_stats())
@@ -921,6 +959,7 @@ impl Trainer {
         &mut self,
         chunk: &[(&[u32], &[u32], &[u8])],
         train_params: &[Tensor],
+        step: bool,
     ) -> Result<(), TrainError> {
         let longest = chunk
             .iter()
@@ -960,8 +999,39 @@ impl Trainer {
             Some(head) => Labels::Gathered(head),
             None => Labels::Full(targets.as_slice(), masks.as_slice()),
         };
-        self.loss_and_step(&out, labels, chunk.len(), false, train_params)
+        if step {
+            self.loss_and_step(&out, labels, chunk.len(), false, train_params)
+        } else {
+            self.loss_and_backward(&out, labels, chunk.len(), false, train_params)
+        }
     }
+}
+
+/// The sequences of `batch` that are trained, each as its input ids, target
+/// ids and loss mask cut to its real length: those with at least two tokens
+/// and a supervised one.
+fn supervised_sequences(batch: &Batch) -> Vec<(&[u32], &[u32], &[u8])> {
+    let mut seqs = Vec::with_capacity(batch.batch_size);
+    for (((input_ids, target_ids), attn), loss_mask) in batch
+        .padded_input_ids
+        .iter()
+        .zip(&batch.padded_target_ids)
+        .zip(&batch.attention_mask)
+        .zip(&batch.loss_masks)
+    {
+        let valid_len = attn.iter().take_while(|&&flag| flag == 1).count();
+        let input_ids = &input_ids[..valid_len];
+        let target_ids = &target_ids[..valid_len];
+        let loss_mask = &loss_mask[..valid_len];
+        if input_ids.len() < 2 || target_ids.is_empty() {
+            continue;
+        }
+        if loss_mask.iter().all(|&m| m == 0) {
+            continue;
+        }
+        seqs.push((input_ids, target_ids, loss_mask));
+    }
+    seqs
 }
 
 /// L2 norm over all gradient tensors: partial sums of squares on the GPU,

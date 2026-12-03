@@ -616,6 +616,80 @@ fn run_batches(
 
 #[test]
 #[ignore = "needs a GPU"]
+fn building_the_kernels_ahead_leaves_none_for_the_first_step() {
+    // The pass over the first batch builds every kernel that training on it
+    // asks for and runs none, so the first optimizer step builds nothing.
+    let dir = TempDir::new("prebuild");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let batch = make_batch(&pattern_pieces(&[
+        (0, 10, 0),
+        (2, 17, 3),
+        (5, 12, 0),
+        (1, 20, 4),
+    ]));
+    let model = build_model(&gpu, dir.path());
+    let (_, params) = sorted_lora_params(&model);
+    let mut t = trainer(&gpu, model, 1e-2).with_grad_accum_steps(4);
+
+    let before = gpu.ctx.gpu_counters();
+    t.build_kernels_for(&batch, &params).expect("pass");
+    let pass = gpu.ctx.gpu_counters().since(&before);
+    assert!(pass.pipelines > 0, "the pass built kernels: {pass:?}");
+    assert_eq!(pass.dispatches, 0, "and ran none: {pass:?}");
+
+    let before = gpu.ctx.gpu_counters();
+    let stats = t.train_batch(&batch, &params).expect("train");
+    let step = gpu.ctx.gpu_counters().since(&before);
+    assert_eq!(step.pipelines, 0, "the step built nothing: {step:?}");
+    assert_eq!(stats.len(), 4);
+    assert!(stats[3].grad_norm.is_some(), "the window of four stepped");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn building_the_kernels_ahead_changes_no_result() {
+    // Bit for bit the same stats and adapters with the pass as without it.
+    let dir = TempDir::new("prebuild-same");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let pieces = pattern_pieces(&[
+        (0, 10, 0),
+        (2, 17, 3),
+        (5, 12, 0),
+        (1, 20, 4),
+        (3, 15, 2),
+        (0, 24, 5),
+    ]);
+    let batches: Vec<Batch> = [0..3, 3..6]
+        .into_iter()
+        .map(|r| make_batch(&pieces[r]))
+        .collect();
+    let (plain_stats, plain_values) = run_batches(&gpu, dir.path(), 3, false, &batches);
+
+    let model = build_model(&gpu, dir.path());
+    let (_, params) = sorted_lora_params(&model);
+    let mut t = trainer(&gpu, model, 1e-2).with_grad_accum_steps(3);
+    t.build_kernels_for(&batches[0], &params).expect("pass");
+    let stats: Vec<_> = batches
+        .iter()
+        .map(|b| t.train_batch(b, &params).expect("train batch"))
+        .collect();
+    let values: Vec<f32> = params.iter().flat_map(|p| host(&gpu, p)).collect();
+
+    let key = |s: &ferrotensor_trainer::StepStats| {
+        (s.loss.to_bits(), s.tokens, s.grad_norm.map(f32::to_bits))
+    };
+    let seen: Vec<_> = stats.iter().flatten().map(key).collect();
+    let want: Vec<_> = plain_stats.iter().flatten().map(key).collect();
+    assert_eq!(seen, want);
+    assert_eq!(seen.len(), 6);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&values), bits(&plain_values));
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn deferred_loss_readback_matches_reading_every_micro_batch() {
     // Windows of four sequences, given as batches of one and two: the
     // deferred trainer reports nothing until a window ends, then the same

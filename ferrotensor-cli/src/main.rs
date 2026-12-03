@@ -2912,6 +2912,25 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         .append(true)
         .open(&metrics_path)?;
 
+    let mut loader = DataLoader::new_with_pad_token(
+        dataset.clone(),
+        args.batch_size,
+        !distributed,
+        base.tokenizer.pad_token_id,
+    )
+    .with_seed(args.seed);
+    // Before the held-out pass, a pass over the first batch of the first
+    // epoch builds the kernels that training asks for, on the cores, and
+    // runs nothing (`Trainer::build_kernels_for`); the loop below starts
+    // every epoch with its own reset.
+    if !dpo_task {
+        loader.set_epoch(0);
+        loader.reset();
+        if let Some(batch) = loader.next() {
+            trainer.build_kernels_for(&batch, &train_params)?;
+        }
+    }
+
     let eval_loss_before = match (&eval_ds, &eval_pairs) {
         (Some(ds), _) => {
             let (loss, tokens) = evaluate(&base, &trainer.model, ds, args.eval_samples).await?;
@@ -2986,13 +3005,6 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     };
 
     eprintln!("  step |   loss | grad norm |       lr | tok/s | s/step");
-    let mut loader = DataLoader::new_with_pad_token(
-        dataset.clone(),
-        args.batch_size,
-        !distributed,
-        base.tokenizer.pad_token_id,
-    )
-    .with_seed(args.seed);
     let mut step = start_step;
     let skip_micro = start_step * micro_per_step;
     let mut micro_seen = 0usize;
