@@ -423,7 +423,7 @@ impl ComputeEngine {
     /// log-sum-exp, or a dummy when `params` says not to write it. With
     /// `rope` the kernel rotates Q and K as it stages them (`params` carries
     /// the matching bit). `lens` holds the sequences' lengths when `params`
-    /// has `has_mask` 2, else a dummy.
+    /// has `has_mask` 2 or 3 (packed), else a dummy.
     pub(super) fn flash_coop_forward(
         &self,
         ctx: &WgpuContext,

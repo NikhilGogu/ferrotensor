@@ -26,6 +26,12 @@
 // rotated back (the transposed rotation) on their way out, so the caller
 // passes and receives tensors of the un-rotated space.
 //
+// With lengths (has_mask 2, causal self-attention of a batch padded on the
+// right) the kernels skip the padding. has_mask 3 is the same batch packed:
+// Q, K, V, O and their gradients hold the real rows only, one sequence after
+// another (see fc_first), while the stats keep the padded [batch, heads, seq]
+// layout. Rotation is by the row inside its sequence either way.
+//
 // Q, K, V, dO, P and dS are rounded to f16 (clamped to the f16 range, and a
 // workgroup that clamped anything counts itself in `fc_overflows` and writes
 // NaN into its first output element, so a dynamic loss scaler backs off).
@@ -125,9 +131,8 @@ struct FlashBwdParams {
 // RoPE: per position, 8 vec4s of cosines then 8 vec4s of sines for the 32
 // frequencies (dims d and d + 32 form a pair). A 16-byte dummy when RoPE is off.
 @group(0) @binding(18) var<storage, read> fc_rot_tab: array<vec4<f32>>;
-// With has_mask 2 (causal self-attention of a batch padded on the right): each
-// sequence's real length as f32, as the scalar kernels take it in their mask
-// binding. A 4-byte dummy otherwise.
+// With has_mask 2 or 3: each sequence's real length as f32, as the scalar
+// kernels take it in their mask binding. A 4-byte dummy otherwise.
 @group(0) @binding(5) var<storage, read> fc_lens: array<f32>;
 
 // Three f16 tiles (K and V tiles have 64 rows, the Q-side tile FC_BR), one f32
@@ -145,8 +150,17 @@ var<workgroup> fc_sd: array<f32, 64>;
 // Rows [0, fc_len(..)) of sequence b are real and the rest are padding, whose
 // output gradient the caller keeps at zero.
 fn fc_len(has_mask: u32, seq: u32, b: u32) -> u32 {
-    if (has_mask != 2u) { return seq; }
+    if (has_mask != 2u && has_mask != 3u) { return seq; }
     return min(u32(fc_lens[b]), seq);
+}
+
+// With has_mask 3, row r of sequence b is row fc_first(seq, b) + r of Q, K,
+// V, O and their gradients. A row past the length belongs to the next
+// sequence, so it is neither loaded nor stored.
+fn fc_first(seq: u32, b: u32) -> u32 {
+    var first = 0u;
+    for (var c = 0u; c < b; c++) { first += min(u32(fc_lens[c]), seq); }
+    return first;
 }
 
 fn fc_bad(v: vec4<f32>) -> bool {
@@ -202,6 +216,14 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let scale = p.scale;
     let rope = (p.rope & 1u) != 0u;
     let len = fc_len(p.has_mask, p.seq_q, b);
+    let packed = p.has_mask == 3u;
+    // The first row of the sequence in Q and O, and in K and V.
+    var q_row0 = b * p.seq_q;
+    var k_row0 = b * p.seq_k;
+    if (packed) {
+        q_row0 = fc_first(p.seq_q, b);
+        k_row0 = q_row0;
+    }
 
     for (var z = li; z < 256u; z += 128u) { fc_zs[z] = 0.0; }
     var overflow = false;
@@ -212,8 +234,8 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         let row = qb * FC_BR + r;
         var lo = vec4<f32>(0.0);
         var hi = vec4<f32>(0.0);
-        if (row < p.seq_q) {
-            let base = ((b * p.seq_q + row) * p.num_heads + h) * 16u + c4;
+        if (row < p.seq_q && (!packed || row < len)) {
+            let base = ((q_row0 + row) * p.num_heads + h) * 16u + c4;
             lo = fc_q[base];
             hi = fc_q[base + 8u];
             if (rope) {
@@ -248,7 +270,7 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     // whose every score is masked for the real rows, so those rows keep
     // their bits.
     let n_kv_len = select(min(n_kv_mask, (len + 63u) / 64u), 0u, qb * FC_BR >= len);
-    let n_kv = select(n_kv_mask, n_kv_len, p.has_mask == 2u);
+    let n_kv = select(n_kv_mask, n_kv_len, p.has_mask == 2u || packed);
     for (var t = 0u; t < n_kv; t++) {
         let k0 = t * 64u;
         for (var e = 0u; e < FC_TE; e++) {
@@ -260,8 +282,8 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
             var k_hi = vec4<f32>(0.0);
             var v_lo = vec4<f32>(0.0);
             var v_hi = vec4<f32>(0.0);
-            if (row < p.seq_k) {
-                let base = ((b * p.seq_k + row) * p.num_kv_heads + kvh) * 16u + c4;
+            if (row < p.seq_k && (!packed || row < len)) {
+                let base = ((k_row0 + row) * p.num_kv_heads + kvh) * 16u + c4;
                 k_lo = fc_k[base];
                 k_hi = fc_k[base + 8u];
                 v_lo = fc_v[base];
@@ -348,11 +370,14 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     var l = 0.0;
     for (var k = 0u; k < FC_LPR; k++) { l += fc_pm[gb + k]; }
     if (i < p.seq_q) {
-        let ob = ((b * p.seq_q + i) * p.num_heads + h) * 64u;
-        // A padding row (lengths only) gets zeros, as in the scalar kernels.
+        // A padding row (lengths only) gets zeros, as in the scalar kernels;
+        // packed, it has no row in the output.
         let real = i < len;
-        for (var e = 0u; e < FC_NC; e++) {
-            fc_out[ob + FC_LPR * e + q] = select(0.0, select(0.0, o_acc[e] / l, l > 0.0), real);
+        if (!packed || real) {
+            let ob = ((q_row0 + i) * p.num_heads + h) * 64u;
+            for (var e = 0u; e < FC_NC; e++) {
+                fc_out[ob + FC_LPR * e + q] = select(0.0, select(0.0, o_acc[e] / l, l > 0.0), real);
+            }
         }
         if (p.write_stats == 1u && q == 0u) {
             // A row that saw no visible key keeps 3.0e38, which makes its P zero in backward.
@@ -362,9 +387,12 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     }
     // After the writes above, so the poison is the last write to that element.
     storageBarrier();
+    // Packed, a block that overflowed loaded a real row, so its first row is real.
     if (overflow) {
         atomicAdd(&fc_overflows[0], 1u);
-        fc_out[((b * p.seq_q + qb * FC_BR) * p.num_heads + h) * 64u] = bitcast<f32>(0x7fc00000u);
+        if (!packed || qb * FC_BR < len) {
+            fc_out[((q_row0 + qb * FC_BR) * p.num_heads + h) * 64u] = bitcast<f32>(0x7fc00000u);
+        }
     }
 }
 
@@ -394,6 +422,14 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     let rope = (p.lse_saved & 2u) != 0u;
     let row_id = (b * p.num_heads + h) * p.seq_q + i;
     let len = fc_len(p.has_mask, p.seq_q, b);
+    let packed = p.has_mask == 3u;
+    // The first row of the sequence in Q, O, dO and dQ, and in K and V.
+    var q_row0 = b * p.seq_q;
+    var k_row0 = b * p.seq_k;
+    if (packed) {
+        q_row0 = fc_first(p.seq_q, b);
+        k_row0 = q_row0;
+    }
     let cq0 = j0 * 16u;        // the columns of this subgroup's dQ accumulators
     let cq1 = cq0 + 16u;
     let cq2 = cq0 + 32u;       //@64
@@ -402,9 +438,10 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     for (var z = li; z < 256u; z += 128u) { fc_zs[z] = 0.0; }
     var overflow = false;
     // Delta from the unrounded O and dO; the lanes of a row split its 16 vec4s.
+    // A padding row's is zero, its output gradient being zero.
     var dsum = 0.0;
-    if (i < p.seq_q) {
-        let ob4 = ((b * p.seq_q + i) * p.num_heads + h) * 16u;
+    if (i < p.seq_q && (!packed || i < len)) {
+        let ob4 = ((q_row0 + i) * p.num_heads + h) * 16u;
         for (var e = 0u; e < FC_DE; e++) {
             let c4 = q * FC_DE + e;
             dsum += dot(fc_o4[ob4 + c4], fc_do[ob4 + c4]);
@@ -434,8 +471,8 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         var q_hi = vec4<f32>(0.0);
         var g_lo = vec4<f32>(0.0);
         var g_hi = vec4<f32>(0.0);
-        if (row < p.seq_q) {
-            let base = ((b * p.seq_q + row) * p.num_heads + h) * 16u + c4;
+        if (row < p.seq_q && (!packed || row < len)) {
+            let base = ((q_row0 + row) * p.num_heads + h) * 16u + c4;
             q_lo = fc_q[base];
             q_hi = fc_q[base + 8u];
             g_lo = fc_do[base];
@@ -481,7 +518,7 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     // As in the forward: with lengths, no key past the sequence's end, and
     // none for a block of padding rows (their dQ stays zero).
     let n_kv_len = select(min(n_kv_mask, (len + 63u) / 64u), 0u, qb * FC_BR >= len);
-    let n_kv = select(n_kv_mask, n_kv_len, p.has_mask == 2u);
+    let n_kv = select(n_kv_mask, n_kv_len, p.has_mask == 2u || packed);
     for (var t = 0u; t < n_kv; t++) {
         let k0 = t * 64u;
         for (var e = 0u; e < FC_TE; e++) {
@@ -493,8 +530,8 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
             var k_hi = vec4<f32>(0.0);
             var v_lo = vec4<f32>(0.0);
             var v_hi = vec4<f32>(0.0);
-            if (row < p.seq_k) {
-                let base = ((b * p.seq_k + row) * p.num_kv_heads + kvh) * 16u + c4;
+            if (row < p.seq_k && (!packed || row < len)) {
+                let base = ((k_row0 + row) * p.num_kv_heads + kvh) * 16u + c4;
                 k_lo = fc_k[base];
                 k_hi = fc_k[base + 8u];
                 v_lo = fc_v[base];
@@ -586,8 +623,8 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     coopStoreT(dq2, &fc_ss[(rb * 16u) * FC_SF + cq2], FC_SF); //@64
     coopStoreT(dq3, &fc_ss[(rb * 16u) * FC_SF + cq3], FC_SF); //@64
     workgroupBarrier();
-    if (i < p.seq_q) {
-        let ob = ((b * p.seq_q + i) * p.num_heads + h) * 64u;
+    if (i < p.seq_q && (!packed || i < len)) {
+        let ob = ((q_row0 + i) * p.num_heads + h) * 64u;
         if (rope) {
             // The pair (c, c + 32) sits in one lane, since 32 is a multiple of FC_LPR.
             for (var e = 0u; e < FC_NC / 2u; e++) {
@@ -605,7 +642,9 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     storageBarrier();
     if (overflow) {
         atomicAdd(&fc_overflows2[0], 1u);
-        fc_dq[((b * p.seq_q + qb * FC_BR) * p.num_heads + h) * 64u] = bitcast<f32>(0x7fc00000u);
+        if (!packed || qb * FC_BR < len) {
+            fc_dq[((q_row0 + qb * FC_BR) * p.num_heads + h) * 64u] = bitcast<f32>(0x7fc00000u);
+        }
     }
 }
 
@@ -637,6 +676,15 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     let scale = p.scale;
     let rope = (p.lse_saved & 2u) != 0u;
     let len = fc_len(p.has_mask, p.seq_q, b);
+    let packed = p.has_mask == 3u;
+    // The first row of the sequence in Q and dO, and in K, V, dK and dV (or
+    // the partials).
+    var q_row0 = b * p.seq_q;
+    var k_row0 = b * p.seq_k;
+    if (packed) {
+        q_row0 = fc_first(p.seq_q, b);
+        k_row0 = q_row0;
+    }
     let cq0 = j0 * 16u;
     let cq1 = cq0 + 16u;
     let cq2 = cq0 + 32u;       //@64
@@ -653,8 +701,8 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
         var k_hi = vec4<f32>(0.0);
         var v_lo = vec4<f32>(0.0);
         var v_hi = vec4<f32>(0.0);
-        if (row < p.seq_k) {
-            let base = ((b * p.seq_k + row) * p.num_kv_heads + kvh) * 16u + c4;
+        if (row < p.seq_k && (!packed || row < len)) {
+            let base = ((k_row0 + row) * p.num_kv_heads + kvh) * 16u + c4;
             k_lo = fc_k[base];
             k_hi = fc_k[base + 8u];
             v_lo = fc_v[base];
@@ -702,7 +750,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     // zero), and a block of padding keys, which only padding queries see,
     // gets a zero dK and dV.
     let n_qt_len = select(min(n_qt_all, (len + 63u) / 64u), 0u, k0 >= len);
-    let n_qt = select(n_qt_all, n_qt_len, p.has_mask == 2u);
+    let n_qt = select(n_qt_all, n_qt_len, p.has_mask == 2u || packed);
     let qt0 = select(0u, (k0 - min(k0, p.causal_offset)) / 64u, p.causal == 1u);
     for (var qt = qt0; qt < n_qt; qt++) {
         let q0 = qt * 64u;
@@ -715,8 +763,8 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
             var q_hi = vec4<f32>(0.0);
             var g_lo = vec4<f32>(0.0);
             var g_hi = vec4<f32>(0.0);
-            if (row < p.seq_q) {
-                let base = ((b * p.seq_q + row) * p.num_heads + h) * 16u + c4;
+            if (row < p.seq_q && (!packed || row < len)) {
+                let base = ((q_row0 + row) * p.num_heads + h) * 16u + c4;
                 q_lo = fc_q[base];
                 q_hi = fc_q[base + 8u];
                 g_lo = fc_do[base];
@@ -837,14 +885,15 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
         workgroupBarrier();
     }
 
-    var out_off = ((b * p.seq_k + kr) * p.num_heads + h) * 64u;
-    if (p.dkv_direct == 1u) { out_off = ((b * p.seq_k + kr) * p.num_kv_heads + kvh) * 64u; }
+    var out_off = ((k_row0 + kr) * p.num_heads + h) * 64u;
+    if (p.dkv_direct == 1u) { out_off = ((k_row0 + kr) * p.num_kv_heads + kvh) * 64u; }
+    let kept = kr < p.seq_k && (!packed || kr < len);
     coopStoreT(dk0, &fc_ss[(rb * 16u) * FC_SF + cq0], FC_SF);
     coopStoreT(dk1, &fc_ss[(rb * 16u) * FC_SF + cq1], FC_SF);
     coopStoreT(dk2, &fc_ss[(rb * 16u) * FC_SF + cq2], FC_SF); //@64
     coopStoreT(dk3, &fc_ss[(rb * 16u) * FC_SF + cq3], FC_SF); //@64
     workgroupBarrier();
-    if (kr < p.seq_k) {
+    if (kept) {
         if (rope) {
             for (var e = 0u; e < FC_NC / 2u; e++) {
                 let c = FC_LPR * e + q;
@@ -864,7 +913,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     coopStoreT(dv2, &fc_ss[(rb * 16u) * FC_SF + cq2], FC_SF); //@64
     coopStoreT(dv3, &fc_ss[(rb * 16u) * FC_SF + cq3], FC_SF); //@64
     workgroupBarrier();
-    if (kr < p.seq_k) {
+    if (kept) {
         for (var e = 0u; e < FC_NC; e++) {
             fc_dv[out_off + FC_LPR * e + q] = fc_ss[rl * FC_SF + FC_LPR * e + q];
         }
@@ -872,8 +921,10 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     storageBarrier();
     if (overflow) {
         atomicAdd(&fc_overflows2[0], 1u);
-        var first = ((b * p.seq_k + k0) * p.num_heads + h) * 64u;
-        if (p.dkv_direct == 1u) { first = ((b * p.seq_k + k0) * p.num_kv_heads + kvh) * 64u; }
-        fc_dk[first] = bitcast<f32>(0x7fc00000u);
+        var first = ((k_row0 + k0) * p.num_heads + h) * 64u;
+        if (p.dkv_direct == 1u) { first = ((k_row0 + k0) * p.num_kv_heads + kvh) * 64u; }
+        if (!packed || k0 < len) {
+            fc_dk[first] = bitcast<f32>(0x7fc00000u);
+        }
     }
 }

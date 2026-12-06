@@ -124,6 +124,55 @@ fn rope_out(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
     ropo_dst[idx2] = v1 * sin_a + v2 * cos_a;
 }
 
+// rope_out for the [rows, heads, head_dim] tensor of a packed attention call:
+// the rows hold the sequences one after another, ropr_lens holds each one's
+// length (as f32, as the attention kernels take them), and a row is rotated by
+// its place in its sequence. The math is rope_out's, line for line, so a
+// packed row gets the bits its padded row gets there. The uniform carries the
+// pair count, so the kernel needs no arrayLength.
+@group(0) @binding(0) var<storage, read> ropr_src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> ropr_dst: array<f32>;
+@group(0) @binding(2) var<storage, read> ropr_inv_freq: array<f32>; // as rope_inv_freq
+@group(0) @binding(3) var<storage, read> ropr_lens: array<f32>;
+@group(0) @binding(4) var<uniform> ropr_params: array<vec4<u32>, 2>; // [head_dim, sequences, pos, heads], [theta bits, inverse, table flag, pairs]
+
+@compute @workgroup_size(64)
+fn rope_rows_out(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let idx = gid.x + gid.y * nwg.x * 64u;
+    if (idx >= ropr_params[1].w) { return; }
+    let head_dim = ropr_params[0].x;
+    let half_dim = head_dim / 2u;
+    let token_idx = idx / half_dim;
+    let dim_idx = idx % half_dim;
+    let base_pos = ropr_params[0].z;
+    let heads = max(ropr_params[0].w, 1u);
+    // The row's place in its sequence.
+    var i = token_idx / heads;
+    for (var b = 0u; b < ropr_params[0].y; b++) {
+        let len = u32(ropr_lens[b]);
+        if (i < len) { break; }
+        i -= len;
+    }
+    let pos = f32(base_pos + i);
+    let freq_exp = -2.0 * f32(dim_idx) / f32(head_dim);
+    let dir = select(1.0, -1.0, ropr_params[1].y != 0u);
+    var inv_freq = 0.0;
+    if (ropr_params[1].z != 0u) {
+        inv_freq = ropr_inv_freq[dim_idx];
+    } else {
+        inv_freq = pow(bitcast<f32>(ropr_params[1].x), freq_exp);
+    }
+    let angle = dir * pos * inv_freq;
+    let cos_a = cos(angle);
+    let sin_a = sin(angle);
+    let idx1 = token_idx * head_dim + dim_idx;
+    let idx2 = idx1 + half_dim;
+    let v1 = ropr_src[idx1];
+    let v2 = ropr_src[idx2];
+    ropr_dst[idx1] = v1 * cos_a - v2 * sin_a;
+    ropr_dst[idx2] = v1 * sin_a + v2 * cos_a;
+}
+
 // --- 3. RMSNorm ---
 @group(0) @binding(0) var<storage, read> rms_input: array<f32>;
 @group(0) @binding(1) var<storage, read> rms_weight: array<f32>;

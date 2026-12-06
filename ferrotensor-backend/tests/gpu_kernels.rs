@@ -2067,18 +2067,23 @@ fn rope_into_a_new_buffer_matches_in_place_and_keeps_the_input() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn a_packed_call_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
     let (_lock, g) = gpu();
-    // Shapes that stay on the scalar kernels on every device, the only ones
-    // that take the packed layout so far: head_dim 40, and 24 rows (under the
-    // cooperative kernels' 32). Sequence ends inside a tile, at the longest
-    // length and after one row; 2/2 heads write dK and dV directly, 4/2 heads
-    // through the per-query-head partials.
+    // head_dim 40, and 24 rows (under the cooperative kernels' 32), stay on
+    // the scalar kernels on every device; head_dim 64 at 64 and 72 rows takes
+    // the cooperative kernels on a device that has them. Sequence ends inside
+    // a tile, at the longest length and after one row; 2/2 heads write dK and
+    // dV directly, 4/2 heads through the per-query-head partials. Then the
+    // same with RoPE, which rotates each packed row by its place in its
+    // sequence: as the cooperative kernels load it, or in the copies the
+    // others take.
     for (seq, lens, heads, kv_heads, head_dim) in [
         (40usize, vec![17u32, 40, 1], 2usize, 2usize, 40usize),
         (24, vec![17, 24, 1, 9], 4, 2, 64),
+        (72, vec![70, 1, 33, 72], 4, 2, 64),
+        (64, vec![64, 40], 2, 2, 64),
     ] {
         let batch = lens.len();
         let rows: usize = lens.iter().map(|&l| l as usize).sum();
-        let seed = (heads * 100 + head_dim) as u64;
+        let seed = (heads * 100 + head_dim + seq) as u64;
         let (qw, kw) = (heads * head_dim, kv_heads * head_dim);
         let q = rand_vec(batch * seq * qw, seed);
         let k = rand_vec(batch * seq * kw, seed + 1);
@@ -2096,7 +2101,10 @@ fn a_packed_call_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
             ..AttentionOptions::default()
         };
         // Forward with stats, then backward: [out, dq, dk, dv] and the stats.
-        let run = |data: [&[f32]; 4], shapes: [&[usize]; 2], opts: &AttentionOptions| {
+        let run = |data: [&[f32]; 4],
+                   shapes: [&[usize]; 2],
+                   opts: &AttentionOptions,
+                   rope: Option<(f32, u32)>| {
             let [qs, ks] = shapes;
             let (qt, kt, vt) = (
                 upload(data[0], qs),
@@ -2105,27 +2113,44 @@ fn a_packed_call_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
             );
             let out = UnifiedTensor::empty(&g.ctx, qs);
             let stats = UnifiedTensor::empty(&g.ctx, &[batch, heads, seq, 2]);
-            g.engine
-                .flash_attention_v2_with_stats(&g.ctx, &qt, &kt, &vt, &out, &stats, opts, None);
             let (dq, dk, dv) = (
                 UnifiedTensor::empty(&g.ctx, qs),
                 UnifiedTensor::empty(&g.ctx, ks),
                 UnifiedTensor::empty(&g.ctx, ks),
             );
             let go = upload(data[3], qs);
-            g.engine.flash_attention_v2_backward_with_stats(
-                &g.ctx, &qt, &kt, &vt, &out, &go, &dq, &dk, &dv, &stats, opts, None,
-            );
+            if let Some((theta, pos)) = rope {
+                g.engine.flash_attention_v2_rope_with_stats(
+                    &g.ctx,
+                    &qt,
+                    &kt,
+                    &vt,
+                    &out,
+                    Some(&stats),
+                    opts,
+                    (theta, pos, None),
+                );
+                g.engine.flash_attention_v2_rope_backward_with_stats(
+                    &g.ctx,
+                    &qt,
+                    &kt,
+                    &vt,
+                    &out,
+                    &go,
+                    [&dq, &dk, &dv],
+                    &stats,
+                    opts,
+                    (theta, pos, None),
+                );
+            } else {
+                g.engine
+                    .flash_attention_v2_with_stats(&g.ctx, &qt, &kt, &vt, &out, &stats, opts, None);
+                g.engine.flash_attention_v2_backward_with_stats(
+                    &g.ctx, &qt, &kt, &vt, &out, &go, &dq, &dk, &dv, &stats, opts, None,
+                );
+            }
             ([read(&out), read(&dq), read(&dk), read(&dv)], read(&stats))
         };
-        let (padded, padded_stats) = run(
-            [&q, &k, &v, &grad],
-            [
-                &[batch, seq, heads, head_dim],
-                &[batch, seq, kv_heads, head_dim],
-            ],
-            &opts,
-        );
         // The real rows only, one sequence after another.
         let pack = |x: &[f32], width: usize| -> Vec<f32> {
             lens.iter()
@@ -2133,30 +2158,6 @@ fn a_packed_call_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
                 .flat_map(|(s, &l)| x[s * seq * width..(s * seq + l as usize) * width].to_vec())
                 .collect()
         };
-        let (packed, packed_stats) = run(
-            [
-                &pack(&q, qw),
-                &pack(&k, kw),
-                &pack(&v, kw),
-                &pack(&grad, qw),
-            ],
-            [&[rows, heads, head_dim], &[rows, kv_heads, head_dim]],
-            &AttentionOptions {
-                lengths: lengths.map(SeqLengths::packed),
-                ..opts
-            },
-        );
-        let what = format!("{heads} heads, head_dim {head_dim}, lengths {lens:?}");
-        for (n, (name, width)) in [("out", qw), ("dq", qw), ("dk", kw), ("dv", kw)]
-            .iter()
-            .enumerate()
-        {
-            assert_eq!(
-                bits(&packed[n]),
-                bits(&pack(&padded[n], *width)),
-                "{name}, {what}"
-            );
-        }
         // The log-sum-exp and Delta of every real row.
         let real_stats = |st: &[f32]| -> Vec<f32> {
             let mut v = Vec::new();
@@ -2168,11 +2169,60 @@ fn a_packed_call_gives_the_real_rows_of_the_padded_call_bit_for_bit() {
             }
             v
         };
-        assert_eq!(
-            bits(&real_stats(&packed_stats)),
-            bits(&real_stats(&padded_stats)),
-            "stats, {what}"
-        );
+        for rope in [None, Some((10_000.0f32, 3u32))] {
+            let runs = g.engine.flash_coop_runs();
+            let (padded, padded_stats) = run(
+                [&q, &k, &v, &grad],
+                [
+                    &[batch, seq, heads, head_dim],
+                    &[batch, seq, kv_heads, head_dim],
+                ],
+                &opts,
+                rope,
+            );
+            let padded_runs = g.engine.flash_coop_runs();
+            let coop = padded_runs != runs;
+            let (packed, packed_stats) = run(
+                [
+                    &pack(&q, qw),
+                    &pack(&k, kw),
+                    &pack(&v, kw),
+                    &pack(&grad, qw),
+                ],
+                [&[rows, heads, head_dim], &[rows, kv_heads, head_dim]],
+                &AttentionOptions {
+                    lengths: lengths.map(SeqLengths::packed),
+                    ..opts
+                },
+                rope,
+            );
+            let what = format!(
+                "{heads} heads, head_dim {head_dim}, lengths {lens:?}, rope {}, cooperative {coop}",
+                rope.is_some()
+            );
+            // The packed call takes the kernels the padded one took.
+            let packed_runs = g.engine.flash_coop_runs();
+            assert_eq!(
+                (packed_runs.0 - padded_runs.0, packed_runs.1 - padded_runs.1),
+                (padded_runs.0 - runs.0, padded_runs.1 - runs.1),
+                "cooperative runs, {what}"
+            );
+            for (n, (name, width)) in [("out", qw), ("dq", qw), ("dk", kw), ("dv", kw)]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    bits(&packed[n]),
+                    bits(&pack(&padded[n], *width)),
+                    "{name}, {what}"
+                );
+            }
+            assert_eq!(
+                bits(&real_stats(&packed_stats)),
+                bits(&real_stats(&padded_stats)),
+                "stats, {what}"
+            );
+        }
     }
 }
 

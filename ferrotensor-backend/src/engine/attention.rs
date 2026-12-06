@@ -507,8 +507,8 @@ impl ComputeEngine {
     ) {
         let packed = packed(opts);
         assert!(
-            !packed || (k.dtype != DType::FP16 && v.dtype != DType::FP16 && rope.is_none()),
-            "a packed call takes f32 keys and values and no rotation (not yet)"
+            !packed || (k.dtype != DType::FP16 && v.dtype != DType::FP16),
+            "a packed call takes f32 keys and values"
         );
         if k.dtype == DType::FP16 || v.dtype == DType::FP16 {
             self.attention_over_f16_cache(ctx, [q, k, v, out], stats, opts, (mask, rope));
@@ -530,7 +530,7 @@ impl ComputeEngine {
             if !self.flash_coop_routes(dims.shape(), opts, mask.is_some()) {
                 // Only the cooperative kernels rotate in place of the load:
                 // the others get rotated copies.
-                let (q_rot, k_rot) = self.rotated_copies(ctx, q, k, r);
+                let (q_rot, k_rot) = self.rotated_copies(ctx, q, k, r, opts);
                 self.attention_forward(ctx, &q_rot, &k_rot, v, out, stats, opts, mask, None);
                 return;
             }
@@ -608,9 +608,7 @@ impl ComputeEngine {
             }
         };
         let shape = dims.shape();
-        // A packed call keeps the scalar kernel until the cooperative kernels
-        // take the packed layout.
-        if !packed && self.flash_coop_routes(shape, opts, mask.is_some()) {
+        if self.flash_coop_routes(shape, opts, mask.is_some()) {
             let lens = (&params, rope, mask_buf);
             self.flash_coop_forward(ctx, shape, [q, k, v, out], stats_buf, lens);
             return;
@@ -803,15 +801,77 @@ impl ComputeEngine {
         q: &UnifiedTensor,
         k: &UnifiedTensor,
         rope: Rope<'_>,
+        opts: &AttentionOptions,
     ) -> (UnifiedTensor, UnifiedTensor) {
-        let head_dim = q.shape.last().copied().unwrap_or(1);
         let q_rot = UnifiedTensor::empty_with_dtype(ctx, &q.shape, q.dtype);
         let k_rot = UnifiedTensor::empty_with_dtype(ctx, &k.shape, k.dtype);
-        let pos = rope.pos as usize;
-        let theta = (rope.theta, rope.inv_freq);
-        self.rope_freqs_to(ctx, (q, &q_rot), head_dim, pos, theta);
-        self.rope_freqs_to(ctx, (k, &k_rot), head_dim, pos, theta);
+        self.rotate_rows(ctx, (q, &q_rot), rope, opts, false);
+        self.rotate_rows(ctx, (k, &k_rot), rope, opts, false);
         (q_rot, k_rot)
+    }
+
+    /// `tensor` rotated by `rope` into `out` (the transposed rotation when
+    /// `inverse`): row `i` of each sequence of a `[batch, seq, heads,
+    /// head_dim]` tensor as position `pos + i`, and for a packed call (see
+    /// [`SeqLengths::packed`]) each row by its place in its sequence, as its
+    /// row of the padded call is rotated.
+    fn rotate_rows(
+        &self,
+        ctx: &WgpuContext,
+        (tensor, out): (&UnifiedTensor, &UnifiedTensor),
+        rope: Rope<'_>,
+        opts: &AttentionOptions,
+        inverse: bool,
+    ) {
+        let head_dim = tensor.shape.last().copied().unwrap_or(1);
+        let theta = (rope.theta, rope.inv_freq);
+        let Some(lengths) = opts.lengths.filter(SeqLengths::is_packed) else {
+            let pos = rope.pos as usize;
+            self.rotate(ctx, (tensor, Some(out)), head_dim, pos, theta, inverse);
+            return;
+        };
+        if let Some(table) = rope.inv_freq {
+            assert!(
+                table.check(head_dim).is_ok(),
+                "the RoPE table was made for head_dim {}, not {head_dim}",
+                table.head_dim
+            );
+        }
+        let total = tensor.shape.iter().product::<usize>();
+        let rows = tensor.shape.first().copied().unwrap_or(1);
+        let heads = total / (rows * head_dim).max(1);
+        let pairs = total / 2;
+        let lens: Vec<f32> = lengths.get().iter().map(|&n| n as f32).collect();
+        let lens = storage_with(ctx, "RoPE Lengths", bytemuck::cast_slice(&lens));
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[
+                head_dim as u32,
+                lengths.get().len() as u32,
+                rope.pos,
+                heads as u32,
+                rope.theta.to_bits(),
+                inverse as u32,
+                u32::from(rope.inv_freq.is_some()),
+                pairs as u32,
+            ]),
+        );
+        let table = match rope.inv_freq {
+            Some(f) => f.device.buffer(),
+            None => self.rope_stub(ctx),
+        };
+        self.run(
+            ctx,
+            &self.rope_rows_out,
+            &[
+                (0, tensor.buffer()),
+                (1, out.buffer()),
+                (2, table),
+                (3, &lens),
+                (4, &params),
+            ],
+            groups64(pairs),
+        );
     }
 
     /// Shared body of the backward entry points; without `saved` stats the
@@ -835,11 +895,6 @@ impl ComputeEngine {
         mask: Option<&UnifiedTensor>,
         rope: Option<Rope<'_>>,
     ) {
-        let packed = packed(opts);
-        assert!(
-            !packed || rope.is_none(),
-            "a packed call takes no rotation (not yet)"
-        );
         let dims = AttentionDims::of_call(q, k, opts);
         if let Some(table) = rope.and_then(|r| r.inv_freq) {
             assert!(
@@ -854,28 +909,22 @@ impl ComputeEngine {
         }
         // The cooperative kernels need the saved log-sum-exp.
         let shape = dims.shape();
-        // A packed call keeps the scalar kernels until the cooperative ones
-        // take the packed layout.
-        let coop =
-            !packed && saved.is_some() && self.flash_coop_routes(shape, opts, mask.is_some());
+        let coop = saved.is_some() && self.flash_coop_routes(shape, opts, mask.is_some());
         if let Some(r) = rope {
             if !coop {
                 // The other kernels see rotated copies, and what they write
                 // for Q and K is the gradient of the rotated tensors: the
                 // transposed rotation turns it into the gradient of the
                 // un-rotated ones.
-                let (q_rot, k_rot) = self.rotated_copies(ctx, q, k, r);
+                let (q_rot, k_rot) = self.rotated_copies(ctx, q, k, r, opts);
                 let gq = UnifiedTensor::empty_with_dtype(ctx, &grad_q.shape, grad_q.dtype);
                 let gk = UnifiedTensor::empty_with_dtype(ctx, &grad_k.shape, grad_k.dtype);
                 let grads = [&gq, &gk, grad_v];
                 self.attention_backward(
                     ctx, &q_rot, &k_rot, v, out, grad_out, grads, saved, opts, mask, None,
                 );
-                let head_dim = q.shape.last().copied().unwrap_or(1);
-                let pos = r.pos as usize;
-                let theta = (r.theta, r.inv_freq);
-                self.rope_freqs_inverse_to(ctx, (&gq, grad_q), head_dim, pos, theta);
-                self.rope_freqs_inverse_to(ctx, (&gk, grad_k), head_dim, pos, theta);
+                self.rotate_rows(ctx, (&gq, grad_q), r, opts, true);
+                self.rotate_rows(ctx, (&gk, grad_k), r, opts, true);
                 return;
             }
         }
@@ -1316,7 +1365,7 @@ impl SeqLengths {
     /// `i` of sequence `b` at the sum of the lengths before `b` plus `i`), so
     /// no padding is stored at all. The kernels attend as over the padded
     /// batch, and a packed call's real rows get the bits of the padded call
-    /// with these lengths. Only the scalar kernels take it so far.
+    /// with these lengths; RoPE rotates each row by its place in its sequence.
     #[must_use]
     pub fn packed(mut self) -> Self {
         self.packed = true;
