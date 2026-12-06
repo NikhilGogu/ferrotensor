@@ -543,8 +543,9 @@ pub struct FusedAttentionNode {
     u: Option<UnifiedTensor>,
     out: UnifiedTensor,
     stats: UnifiedTensor,
-    /// For [`Tensor::fused_attention_rows`]: the padded rows of q, k, v and
-    /// `out` that hold the real rows of `x`.
+    /// For [`Tensor::fused_attention_rows`]: the real rows of `x` among the
+    /// padded rows. q, k, v and `out` hold the padded rows, or only the real
+    /// ones when attention ran packed (see [`RowMap::packed`]).
     rows: Option<RowMap>,
 }
 
@@ -586,6 +587,15 @@ impl RowMap {
         self.ids.shape[0]
     }
 
+    /// The lengths of a packed attention call over the real rows themselves
+    /// (see [`SeqLengths::packed`]), which needs no scatter or gather: when
+    /// every sequence's real rows come first and `geom` has no window.
+    fn packed(&self, geom: &AttentionGeometry) -> Option<SeqLengths> {
+        self.lengths
+            .filter(|_| geom.window == 0)
+            .map(SeqLengths::packed)
+    }
+
     /// `real` (`[real, width]`) at its padded rows, with zeros at the pads.
     fn scatter(
         &self,
@@ -615,16 +625,28 @@ impl RowMap {
 }
 
 impl FusedAttentionNode {
+    /// The real rows' count when attention ran packed (see [`RowMap::packed`]).
+    fn packed_rows(&self) -> Option<usize> {
+        let map = self.rows.as_ref()?;
+        map.packed(&self.geom).map(|_| map.real())
+    }
+
+    /// `t` as attention took it: `[batch, seq, heads, head_dim]`, or packed
+    /// `[rows, heads, head_dim]`.
     fn view4(&self, t: &UnifiedTensor, heads: usize) -> UnifiedTensor {
-        t.reshaped(&[self.shape[0], self.shape[1], heads, self.geom.head_dim])
+        match self.packed_rows() {
+            Some(rows) => t.reshaped(&[rows, heads, self.geom.head_dim]),
+            None => t.reshaped(&[self.shape[0], self.shape[1], heads, self.geom.head_dim]),
+        }
     }
 
     /// The gradients of q, k and v before RoPE on the rows the projections
     /// ran on: every padded row, or the real rows of
     /// [`Tensor::fused_attention_rows`], whose output gradient `grad` goes
-    /// to the padded layout first with zeros at the pads.
+    /// to the padded layout first with zeros at the pads unless attention
+    /// ran packed.
     fn qkv_grads(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> [UnifiedTensor; 3] {
-        let Some(map) = &self.rows else {
+        let Some(map) = self.rows.as_ref().filter(|_| self.packed_rows().is_none()) else {
             return self.flash_backward(grad, engine);
         };
         let ctx = &self.x.ctx;
@@ -636,7 +658,9 @@ impl FusedAttentionNode {
     /// The gradients of q, k and v before RoPE, as `[m, width]` matrices.
     fn flash_backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> [UnifiedTensor; 3] {
         let ctx = &self.x.ctx;
-        let m = self.shape[0] * self.shape[1];
+        let m = self
+            .packed_rows()
+            .unwrap_or(self.shape[0] * self.shape[1]);
         let (qw, kw) = (self.q.shape[1], self.k.shape[1]);
         let dq = UnifiedTensor::empty(ctx, &[m, qw]);
         let dk = UnifiedTensor::empty(ctx, &[m, kw]);
@@ -657,7 +681,9 @@ impl FusedAttentionNode {
             [&views[0], &views[1], &views[2]],
             &self.stats,
             &AttentionOptions {
-                lengths: self.rows.as_ref().and_then(|m| m.lengths),
+                lengths: self.rows.as_ref().and_then(|m| {
+                    m.packed(&self.geom).or(m.lengths)
+                }),
                 ..self.geom.options()
             },
             (self.geom.theta, self.geom.pos, self.geom.inv_freq.as_ref()),
@@ -784,12 +810,14 @@ impl Tensor {
     /// [`fused_attention`](Self::fused_attention) of a batch padded on the
     /// right, from its real rows `x` (`[rows.len(), in]`) only: `rows` are
     /// their places among the `batch * seq` padded rows, ascending. The q, k
-    /// and v projections and their adapters run on the real rows; RoPE and
-    /// flash attention run on the padded layout with zeros at the pads, which
-    /// no real row attends to (the masking is causal and the padding on the
-    /// right). Returns the real rows of the output, `[rows.len(), n_heads *
-    /// head_dim]`, whose values are those of the padded op's rows `rows` up
-    /// to rounding. `None` when `x` is not `[rows.len(), in]` or a row is not
+    /// and v projections and their adapters run on the real rows. When every
+    /// sequence's real rows come first and `geom` has no window, RoPE and
+    /// flash attention run on those rows too (packed, each row rotated by its
+    /// place in its sequence); otherwise on the padded layout with zeros at
+    /// the pads, which no real row attends to (the masking is causal and the
+    /// padding on the right). Returns the real rows of the output,
+    /// `[rows.len(), n_heads * head_dim]`, whose values are those of the
+    /// padded op's rows `rows` up to rounding. `None` when `x` is not `[rows.len(), in]` or a row is not
     /// above the one before it and below `batch * seq`.
     ///
     /// # Panics
@@ -861,15 +889,27 @@ impl Tensor {
             .as_ref()
             .map(|l| UnifiedTensor::empty(ctx, &[m, 3 * l.rank]));
         proj.forward(engine, ctx, &x2, &[&q, &k, &v], u.as_ref());
+        // Packed, attention takes the real rows as they are; otherwise they
+        // go to the padded layout first.
+        let packed = rows.as_ref().and_then(|map| map.packed(geom));
         let [q, k, v] = match &rows {
-            Some(map) => [&q, &k, &v].map(|t| map.scatter(engine, ctx, t)),
-            None => [q, k, v],
+            Some(map) if packed.is_none() => [&q, &k, &v].map(|t| map.scatter(engine, ctx, t)),
+            _ => [q, k, v],
         };
 
-        let out = UnifiedTensor::empty(ctx, &[batch, seq, qw]);
-        let stats = UnifiedTensor::empty(ctx, &[batch, geom.n_heads, seq, 2]);
-        let view =
-            |t: &UnifiedTensor, heads: usize| t.reshaped(&[batch, seq, heads, geom.head_dim]);
+        let out = match packed {
+            Some(_) => UnifiedTensor::empty(ctx, &[m, qw]),
+            None => UnifiedTensor::empty(ctx, &[batch, seq, qw]),
+        };
+        // A packed call's stats rows are those of its longest sequence.
+        let stats_seq = packed.map_or(seq, |l| {
+            l.get().iter().copied().max().unwrap_or(0) as usize
+        });
+        let stats = UnifiedTensor::empty(ctx, &[batch, geom.n_heads, stats_seq, 2]);
+        let view = |t: &UnifiedTensor, heads: usize| match packed {
+            Some(_) => t.reshaped(&[m, heads, geom.head_dim]),
+            None => t.reshaped(&[batch, seq, heads, geom.head_dim]),
+        };
         let record = recording();
         engine.flash_attention_v2_rope_with_stats(
             ctx,
@@ -879,14 +919,14 @@ impl Tensor {
             &view(&out, geom.n_heads),
             record.then_some(&stats),
             &AttentionOptions {
-                lengths: rows.as_ref().and_then(|m| m.lengths),
+                lengths: packed.or(rows.as_ref().and_then(|m| m.lengths)),
                 ..geom.options()
             },
             (geom.theta, geom.pos, geom.inv_freq.as_ref()),
         );
         let result = match &rows {
-            Some(map) => map.gather(engine, ctx, &out),
-            None => out.clone(),
+            Some(map) if packed.is_none() => map.gather(engine, ctx, &out),
+            _ => out.clone(),
         };
         if !record {
             return Tensor::frozen(ctx.clone(), result);
