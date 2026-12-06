@@ -2982,6 +2982,9 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     // and the training passes over the batches of the epoch that
     // `Trainer::batches_for_kernels` picks (`Trainer::build_kernels_for`).
     // The loop below starts every epoch with its own reset.
+    // Measurement build: what the pass builds, and what is still built after it.
+    let pass_counts = base.ctx.gpu_counters();
+    let pass_started = std::time::Instant::now();
     if !dpo_task {
         loader.set_epoch(0);
         loader.reset();
@@ -3001,6 +3004,14 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             Ok(())
         })?;
     }
+    let after_pass = base.ctx.gpu_counters();
+    let built = after_pass.since(&pass_counts);
+    eprintln!(
+        "FT-KERNEL-PASS {} pipelines, {:.2} s summed, {:.2} s wall",
+        built.pipelines,
+        built.pipeline_time.as_secs_f64(),
+        pass_started.elapsed().as_secs_f64()
+    );
 
     let eval_loss_before = match (&eval_ds, &eval_pairs) {
         (Some(ds), _) => {
@@ -3342,6 +3353,12 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
             record.shapes_tuned, record.shapes_cached, record.seconds
         );
     }
+    let late = base.ctx.gpu_counters().since(&after_pass);
+    eprintln!(
+        "FT-KERNELS-LATE {} pipelines, {:.2} s summed",
+        late.pipelines,
+        late.pipeline_time.as_secs_f64()
+    );
     Ok(TrainSummary {
         steps: step,
         first_loss,
