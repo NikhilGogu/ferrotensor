@@ -1,0 +1,46 @@
+name: Windows CLI (fork build)
+
+# A build of the CLI for x86_64-pc-windows-msvc, so that DX12 and Vulkan can be tried on a Windows GPU before a
+# release job is proposed (issue #336, proposal (b)). It makes an artefact only: no tag and no release.
+
+on:
+  push:
+    branches: ["ci/windows-cli"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo build --release --locked -p ferrotensor-cli --target x86_64-pc-windows-msvc
+      - name: Package
+        shell: bash
+        run: |
+          name="ferrotensor-cli-${GITHUB_SHA::7}-x86_64-pc-windows-msvc"
+          mkdir "$name"
+          cp target/x86_64-pc-windows-msvc/release/ferrotensor.exe LICENSE-MIT LICENSE-APACHE README.md "$name/"
+          7z a "$name.zip" "$name" > /dev/null
+          sha256sum "$name.zip" > "$name.zip.sha256"
+          cat "$name.zip.sha256"
+      # The runner has no GPU; DX12 lists WARP, Microsoft's software adapter. This shows the binary starts and runs
+      # the kernel checks, and does not fail the job.
+      - name: info --check on the runner
+        shell: bash
+        run: ./target/x86_64-pc-windows-msvc/release/ferrotensor.exe info --check --json || true
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: ferrotensor-cli-x86_64-pc-windows-msvc
+          path: ferrotensor-cli-*.zip*
