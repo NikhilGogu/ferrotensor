@@ -245,8 +245,8 @@ pub(super) struct TuneKey {
     transposed_b: bool,
     loader: LoaderKind,
     epilogue: EpilogueKind,
-    /// The smallest of 64, 128, 192, 256, 512, 1024, 2048 and 4096 that
-    /// holds the rows.
+    /// The smallest of 64, 128, 192, 256, 512, 640, 768, 1024, 2048 and 4096
+    /// that holds the rows.
     m_bucket: u32,
     n: u32,
     k: u32,
@@ -291,7 +291,10 @@ impl TuneKey {
 /// are coarser than the router's buckets: a key per router bucket gave 135M and
 /// 360M steps, which visit each key a few times, 11 keys still timing
 /// candidates at the end of a 120-step run instead of 7, and the timing of
-/// slower candidates cost them about 1% of the step.
+/// slower candidates cost them about 1% of the step. Past 512 rows the buckets
+/// are 640, 768 and 1024: a tile tuned at 1024 rows can leave a product of
+/// just over 512 rows a second wave that is mostly idle, so it took as long
+/// as at 1024 rows (SmolLM2-1.7B's MLP on an H100, 513 to 651 rows).
 pub(super) fn m_bucket(m: u32) -> u32 {
     match m {
         0..=64 => 64,
@@ -299,7 +302,9 @@ pub(super) fn m_bucket(m: u32) -> u32 {
         129..=192 => 192,
         193..=256 => 256,
         257..=512 => 512,
-        513..=1024 => 1024,
+        513..=640 => 640,
+        641..=768 => 768,
+        769..=1024 => 1024,
         1025..=2048 => 2048,
         _ => 4096,
     }
@@ -1317,9 +1322,15 @@ mod tests {
     fn rows_share_a_key_within_their_bucket() {
         let bucket = |m| TuneKey::new(false, KEY, (m, 576, 576)).m_bucket();
         assert_eq!(
-            [1, 64, 65, 128, 129, 192, 193, 256, 257, 512, 513, 1024, 1025, 2048, 2049, 9000]
-                .map(m_bucket),
-            [64, 64, 128, 128, 192, 192, 256, 256, 512, 512, 1024, 1024, 2048, 2048, 4096, 4096]
+            [
+                1, 64, 65, 128, 129, 192, 193, 256, 257, 512, 513, 640, 641, 768, 769, 1024, 1025,
+                2048, 2049, 9000
+            ]
+            .map(m_bucket),
+            [
+                64, 64, 128, 128, 192, 192, 256, 256, 512, 512, 640, 640, 768, 768, 1024, 1024,
+                2048, 2048, 4096, 4096
+            ]
         );
         assert_eq!(bucket(200), bucket(256));
         assert_ne!(bucket(256), bucket(257));
