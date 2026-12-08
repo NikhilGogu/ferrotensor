@@ -421,6 +421,12 @@ struct TrainArgs {
     /// one at a time.
     #[arg(long, default_value_t = 1)]
     batch_size: usize,
+    /// Batch SFT examples in the order of their length, as MLX-LM does: each
+    /// epoch sorts the shuffled examples by token count, cuts them into
+    /// batches of --batch-size and shuffles the order of the batches, so a
+    /// batch has little padding. This flag keeps the plain shuffle instead.
+    #[arg(long)]
+    no_length_buckets: bool,
     /// Batches per optimizer step.
     #[arg(long, default_value_t = 4)]
     grad_accum: usize,
@@ -2404,6 +2410,13 @@ struct LossScalerRecord {
     f16_overflows: u64,
 }
 
+/// Whether the batches of an SFT run are cut from examples sorted by length.
+/// Other tasks keep the plain shuffle: packed pretraining rows have one
+/// length, and a run of several processes does not shuffle.
+fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
+    !args.no_length_buckets && args.data.task == Task::Sft && !distributed
+}
+
 /// Runs `train` and returns its summary.
 async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
     if args.lite {
@@ -2993,6 +3006,9 @@ async fn train(mut args: TrainArgs) -> Result<TrainSummary> {
         base.tokenizer.pad_token_id,
     )
     .with_seed(args.seed);
+    if length_buckets_on(&args, distributed) {
+        loader = loader.with_length_buckets();
+    }
     let mut step = start_step;
     let skip_micro = start_step * micro_per_step;
     let mut micro_seen = 0usize;
