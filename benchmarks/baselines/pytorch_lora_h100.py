@@ -24,6 +24,12 @@ Added for the comparison:
   (the launch time, set just before the process starts); peak memory; versions;
 - --packed: padding-free training, each batch one packed row, attention through FlashAttention 4's
   variable-length kernel (flash_attn.cute), the LM head on supervised rows only.
+- --dynamic: torch.compile(dynamic=True), one graph for every padded length; --compile also takes
+  max-autotune-no-cudagraphs.
+- --length-buckets: Ferrotensor's length-bucket batch order (#319), for length grouping on both sides.
+- --skip-batches: Ferrotensor does not count a batch whose update its loss scaler skips (batches 1 and 19 of the
+  shuffled order and 0 and 46 of the grouped order in the H100 runs), so its 250 updates use 252 batches; this passes over the same batches, step k then trains on
+  the same 8 examples as Ferrotensor's update k.
 """
 
 import argparse
@@ -46,15 +52,27 @@ from transformers import AutoModelForCausalLM  # noqa: E402
 MASK64 = (1 << 64) - 1
 
 
-def ferro_order(n, seed, epoch):
-    """ferrotensor_trainer::data::DataLoader::reset with a seed (main 36b9824)."""
+def ferro_order(n, seed, epoch, lengths=None, batch_size=8):
+    """ferrotensor_trainer::data::DataLoader::reset with a seed (main 36b9824). With `lengths` (each example's
+    max(input, target) length), the length buckets of #319 (develop 4c7efeb): the shuffled order sorted by length
+    (stable), cut into batches of `batch_size`, and the batches shuffled with the same generator."""
     s = (seed ^ ((epoch * 0x9E3779B97F4A7C15) & MASK64)) & MASK64
     state = (s + 1) & MASK64
+
+    def shuffle(items):
+        nonlocal state
+        for i in range(len(items) - 1, 0, -1):
+            state = (state * 6364136223846793005 + 1) & MASK64
+            j = (state >> 33) % (i + 1)
+            items[i], items[j] = items[j], items[i]
+
     idx = list(range(n))
-    for i in range(n - 1, 0, -1):
-        state = (state * 6364136223846793005 + 1) & MASK64
-        j = (state >> 33) % (i + 1)
-        idx[i], idx[j] = idx[j], idx[i]
+    shuffle(idx)
+    if lengths is not None:
+        idx.sort(key=lambda i: lengths[i])  # stable, as sort_by_cached_key
+        batches = [idx[k:k + batch_size] for k in range(0, n, batch_size)]
+        shuffle(batches)
+        idx = [i for b in batches for i in b]
     return idx
 
 
@@ -255,7 +273,13 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--precision", choices=["f32", "tf32", "bf16", "fp16"], required=True)
     ap.add_argument("--base-dtype", choices=["f32", "half"], default="f32")
-    ap.add_argument("--compile", choices=["none", "default", "max-autotune"], default="none")
+    ap.add_argument("--compile", choices=["none", "default", "max-autotune", "max-autotune-no-cudagraphs"],
+                    default="none")
+    ap.add_argument("--dynamic", action="store_true", help="torch.compile(dynamic=True): symbolic sequence length")
+    ap.add_argument("--length-buckets", action="store_true", help="the batch order of Ferrotensor's length buckets "
+                    "(#319, on by default for SFT on develop since 4c7efeb)")
+    ap.add_argument("--skip-batches", default="", help="comma-separated 0-based batch numbers, counted across epochs, "
+                    "passed over without a step: the batches whose update Ferrotensor's loss scaler skipped")
     ap.add_argument("--bucket", type=int, default=1)
     ap.add_argument("--fused-adamw", action="store_true")
     ap.add_argument("--attn", choices=["sdpa", "eager"], default="sdpa")
@@ -326,7 +350,8 @@ def main():
         for name in ("recompile_limit", "cache_size_limit"):
             if hasattr(torch._dynamo.config, name):
                 setattr(torch._dynamo.config, name, 64)
-        step_loss = torch.compile(eager_loss, dynamic=False, mode=None if args.compile == "default" else args.compile)
+        step_loss = torch.compile(eager_loss, dynamic=args.dynamic,
+                                  mode=None if args.compile == "default" else args.compile)
 
     base = {
         "framework": f"pytorch {torch.__version__} + peft",
@@ -340,6 +365,8 @@ def main():
         "train_supervised_tokens": sum(sum(e[2]) for e in train),
     }
     per_epoch = len(train) // args.batch_size  # 2000 / 8: no partial batch
+    lengths = [max(len(e[0]), len(e[1])) for e in train] if args.length_buckets else None
+    skip = {int(x) for x in args.skip_batches.split(",") if x.strip()}
     model.train()
 
     def evaluate(summary, when):
@@ -368,10 +395,14 @@ def main():
             torch.cuda.reset_peak_memory_stats()
         step_times, step_losses, step_losses_tokw, lens, reals, loss_tokens = [], [], [], [], [], []
         first_update = None
+        nb, order_epoch = 0, None  # the next batch, counted across epochs (not `g`: the LR loop below rebinds g)
         for step in range(1, args.steps + 1):
-            epoch, k = divmod(step - 1, per_epoch)
-            if k == 0:
-                order = ferro_order(len(train), args.seed, epoch)
+            while nb in skip:
+                nb += 1
+            epoch, k = divmod(nb, per_epoch)
+            nb += 1
+            if epoch != order_epoch:
+                order, order_epoch = ferro_order(len(train), args.seed, epoch, lengths, args.batch_size), epoch
             sync()
             ts = time.perf_counter()
             batch = [train[i] for i in order[k * args.batch_size:(k + 1) * args.batch_size]]
@@ -445,7 +476,7 @@ def main():
     # the gradients of the prewarm passes are dropped and no optimizer step is taken.
     d = args.serve
     os.makedirs(d, exist_ok=True)
-    shapes = padded_shapes(train, ferro_order(len(train), args.seed, 0), min(args.steps, per_epoch),
+    shapes = padded_shapes(train, ferro_order(len(train), args.seed, 0, lengths, args.batch_size), min(args.steps, per_epoch),
                            args.batch_size, args.bucket)
     tw = time.time()
     for n, batch in sorted(shapes.items()):
