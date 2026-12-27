@@ -4571,3 +4571,16 @@ fn train_with_save_lora_creates_missing_parent_directory() {
         "failing --out must not leave --save-lora parent directory behind"
     );
 }
+
+#[test]
+fn export_gguf_warns_when_base_has_no_chat_template() {
+    let model = packable_model("export-no-template");
+    let out = model.path().join("plain.gguf");
+    let run = ferrotensor(&["export-gguf", "--model", s(model.path()), "--out", s(&out)]);
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("warning:") && stderr.contains("chat_template"),
+        "expected missing chat_template warning on stderr, got: {stderr}"
+    );
+}

@@ -48,6 +48,49 @@ impl ChatTemplate {
         }
     }
 
+    /// Short identifier stored in adapter metadata.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::ChatMl => "chatml",
+            Self::Llama3 => "llama3",
+            Self::Zephyr => "zephyr",
+            Self::Mistral => "mistral",
+        }
+    }
+
+    /// Parses a template identifier written by [`slug`](Self::slug).
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "chatml" => Some(Self::ChatMl),
+            "llama3" => Some(Self::Llama3),
+            "zephyr" => Some(Self::Zephyr),
+            "mistral" => Some(Self::Mistral),
+            _ => None,
+        }
+    }
+
+    /// Jinja chat template matching [`format_messages`](Self::format_messages)
+    /// for `tokenizer_config.json` and GGUF `tokenizer.chat_template`.
+    #[must_use]
+    pub const fn jinja(self) -> &'static str {
+        match self {
+            Self::ChatMl => {
+                "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n'}}{% endfor %}{% if add_generation_prompt %}{{'<|im_start|>assistant\\n'}}{% endif %}"
+            }
+            Self::Llama3 => {
+                "{% for message in messages %}{{'<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' + message['content'] + '<|eot_id|>'}}{% endfor %}{% if add_generation_prompt %}{{'<|start_header_id|>assistant<|end_header_id|>\\n\\n'}}{% endif %}"
+            }
+            Self::Zephyr => {
+                "{% for message in messages %}{{'<|' + message['role'] + '|>\\n' + message['content'] + '</s>\\n'}}{% endfor %}{% if add_generation_prompt %}{{'<|assistant|>\\n'}}{% endif %}"
+            }
+            Self::Mistral => {
+                "{%- set ns = namespace(sys='', has_sys=false, last_user=-1) -%}{%- for m in messages -%}{%- if m['role'] == 'system' -%}{%- if ns.has_sys -%}{%- set ns.sys = ns.sys + '\\n\\n' + m['content'] -%}{%- else -%}{%- set ns.sys = m['content'] -%}{%- endif -%}{%- set ns.has_sys = true -%}{%- endif -%}{%- if m['role'] == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}{%- endfor -%}{%- for m in messages -%}{%- if m['role'] == 'user' and loop.index0 == ns.last_user and ns.has_sys -%}{{'[INST] ' + ns.sys + '\\n\\n' + m['content'] + '[/INST]'}}{%- elif m['role'] == 'user' -%}{{'[INST] ' + m['content'] + '[/INST]'}}{%- elif m['role'] == 'assistant' -%}{{' ' + m['content'] + '</s>'}}{%- endif -%}{%- endfor -%}"
+            }
+        }
+    }
+
     /// Special token that ends an assistant turn in this template.
     #[must_use]
     pub const fn stop_token(self) -> &'static str {
@@ -2524,6 +2567,16 @@ mod tests {
         assert_eq!(ChatTemplate::Llama3.stop_token(), "<|eot_id|>");
         assert_eq!(ChatTemplate::Zephyr.stop_token(), "</s>");
         assert_eq!(ChatTemplate::Mistral.stop_token(), "</s>");
+        for template in [
+            ChatTemplate::ChatMl,
+            ChatTemplate::Llama3,
+            ChatTemplate::Zephyr,
+            ChatTemplate::Mistral,
+        ] {
+            assert_eq!(ChatTemplate::from_slug(template.slug()), Some(template));
+            assert!(!template.jinja().is_empty());
+        }
+        assert_eq!(ChatTemplate::from_slug("none"), None);
     }
 
     #[test]
@@ -2602,6 +2655,66 @@ mod tests {
             Tokenizer::from_json_text(Path::new("pair_trunc.json"), &pair_json.to_string(), None)?;
         assert_eq!(pair_tok.encode("abcdefgh")?.len(), 7);
         assert_eq!(pair_tok.encode_continuation("abcdefgh")?.len(), 7);
+        Ok(())
+    }
+
+    #[test]
+    fn jinja_templates_match_format_messages_in_interpreter() -> TestResult {
+        use crate::chat_template::{ChatTemplate as JinjaTemplate, Value};
+
+        let cases: &[&[(&str, &str)]] = &[
+            &[("user", "Hello")],
+            &[("system", "Be brief."), ("user", "Hello")],
+            &[
+                ("system", "Rule one."),
+                ("system", "Rule two."),
+                ("user", "First"),
+                ("assistant", "Reply"),
+                ("user", "Second"),
+            ],
+            &[
+                ("user", "First"),
+                ("assistant", "Reply"),
+                ("user", "Second"),
+            ],
+        ];
+
+        for tpl in [
+            ChatTemplate::ChatMl,
+            ChatTemplate::Llama3,
+            ChatTemplate::Zephyr,
+            ChatTemplate::Mistral,
+        ] {
+            let parsed = JinjaTemplate::parse(tpl.jinja())?;
+            for &msgs in cases {
+                let value = Value::list(
+                    msgs.iter()
+                        .map(|&(role, content)| {
+                            Value::dict([
+                                ("role", Value::str(role)),
+                                ("content", Value::str(content)),
+                            ])
+                        })
+                        .collect(),
+                );
+                let rendered = parsed.render(value.clone(), None, Vec::new())?;
+                assert_eq!(rendered, tpl.format_messages(msgs), "{tpl:?} {msgs:?}");
+
+                let no_gen = parsed.render(
+                    value,
+                    None,
+                    vec![("add_generation_prompt".to_string(), Value::Bool(false))],
+                )?;
+                if tpl == ChatTemplate::Mistral {
+                    assert_eq!(no_gen, rendered, "Mistral ignores add_generation_prompt");
+                } else {
+                    assert!(
+                        rendered.starts_with(&no_gen) && rendered.len() > no_gen.len(),
+                        "{tpl:?} without generation prompt should drop the open assistant header"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
