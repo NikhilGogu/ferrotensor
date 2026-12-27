@@ -175,10 +175,10 @@ jobs:
         run: cargo test --release -p ferrotensor-autograd --test grad_check -- --test-threads=1
       - name: Tensor API GPU parity
         run: cargo test --release -p ferrotensor --lib -- --test-threads=1
-      - name: Tensor API GPU parity with op fusion on
+      - name: Tensor API GPU parity with op fusion off
         run: cargo test --release -p ferrotensor --lib -- --test-threads=1
         env:
-          FERROTENSOR_FUSION: "1"
+          FERROTENSOR_FUSION: "0"
       - name: Examples (GPU)
         run: scripts/run-examples.sh --gpu
       - name: Hardware report (quick)
@@ -389,11 +389,11 @@ jobs:
       - name: Tensor API GPU parity
         if: ${{ !cancelled() && matrix.slice == 'workspace' }}
         run: cargo test --release -p ferrotensor --lib -- --test-threads=1
-      - name: Tensor API GPU parity with op fusion on
+      - name: Tensor API GPU parity with op fusion off
         if: ${{ !cancelled() && matrix.slice == 'workspace' }}
         run: cargo test --release -p ferrotensor --lib -- --test-threads=1
         env:
-          FERROTENSOR_FUSION: "1"
+          FERROTENSOR_FUSION: "0"
 
   gpu-metal:
     name: GPU tests (Metal, Apple silicon runner)
@@ -520,11 +520,11 @@ jobs:
       - name: Tensor API GPU parity
         if: ${{ !cancelled() && (matrix.slice == '1/4, small-m and tensor API' || matrix.slice == 'full') }}
         run: cargo test --release -p ferrotensor --lib -- --test-threads=1
-      - name: Tensor API GPU parity with op fusion on
+      - name: Tensor API GPU parity with op fusion off
         if: ${{ !cancelled() && (matrix.slice == '1/4, small-m and tensor API' || matrix.slice == 'full') }}
         run: cargo test --release -p ferrotensor --lib -- --test-threads=1
         env:
-          FERROTENSOR_FUSION: "1"
+          FERROTENSOR_FUSION: "0"
 
   gpu-dx12:
     name: ${{ github.event_name == 'pull_request' && 'GPU tests (DX12, WARP)' || 'DX12 pull-request gate' }}
