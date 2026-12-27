@@ -187,6 +187,25 @@ struct CallTags {
     close: u32,
 }
 
+/// Rejects `serve` flags that `qwen4_moe` models do not support.
+pub(super) fn validate_args(args: &ServeArgs) -> Result<()> {
+    if args.lora.is_some() {
+        return Err(unmet("--lora is not supported for qwen4_moe models"));
+    }
+    if args.draft.is_some() {
+        return Err(unmet(
+            "--draft is not used for qwen4_moe models: the built-in MTP head runs automatically unless --no-draft is passed",
+        ));
+    }
+    qwen4_run::reject_unsupported_model_flags(&args.model, &args.kv_cache)?;
+    if args.max_context_set || args.max_context != 4096 {
+        return Err(unmet(
+            "--max-context is not supported for qwen4_moe models; use --context",
+        ));
+    }
+    Ok(())
+}
+
 /// Runs the server for a Qwen4 model until the process ends.
 ///
 /// Routes into the multi-conversation paged server whenever all routed experts fit
@@ -197,14 +216,7 @@ struct CallTags {
 /// [`crate::Unmet`] for a flag the model does not support; the usual loading errors
 /// otherwise.
 pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListener) -> Result<()> {
-    if args.lora.is_some() {
-        return Err(unmet("--lora is not supported for qwen4_moe models"));
-    }
-    if args.draft.is_some() {
-        return Err(unmet(
-            "--draft is not used for qwen4_moe models: the built-in MTP head runs automatically unless --no-draft is passed",
-        ));
-    }
+    validate_args(&args)?;
     let config = qwen4_run::load_config(&input)?;
     let tokenizer = qwen4_run::load_tokenizer(&input)?;
     let sidecar = qwen4_run::sidecar_path(&input, &args.qwen4);

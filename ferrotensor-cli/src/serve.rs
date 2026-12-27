@@ -95,6 +95,9 @@ pub struct ServeArgs {
     /// Context length in tokens for a model whose config.json has none.
     #[arg(long, default_value_t = 4096, value_name = "N")]
     max_context: usize,
+    /// Whether `--max-context` was explicitly passed on the command line.
+    #[arg(skip)]
+    pub(crate) max_context_set: bool,
     /// The most memory of the key-value cache, in gigabytes. It holds the
     /// conversations that run and the prompts of earlier ones, so that the next
     /// request of a conversation runs only what is new. It grows as it is used.
@@ -237,6 +240,16 @@ impl Defaults {
 /// [`Unmet`] when the address cannot be bound or the model cannot be served; the usual
 /// loading errors otherwise.
 pub async fn run(args: ServeArgs) -> Result<()> {
+    if args.qwen4.fast {
+        return Err(unmet(
+            "--fast is for `generate` and `chat`: the server runs the exact model only",
+        ));
+    }
+    let qwen4_input = qwen4_run::detect(&args.model.model);
+    if qwen4_input.is_some() {
+        qwen4_run::refuse_gpu_number(&args.model)?;
+        qwen4::validate_args(&args)?;
+    }
     for (name, value) in [
         ("--max-context", args.max_context as u64),
         ("--max-batch", args.max_batch as u64),
@@ -259,11 +272,6 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         args.max_tokens_cap,
         Template::Chat(ChatTemplate::ChatMl),
     )?;
-    if args.qwen4.fast {
-        return Err(unmet(
-            "--fast is for `generate` and `chat`: the server runs the exact model only",
-        ));
-    }
     // Bind first: a port that is taken fails now, not after the model loads.
     let listener = TcpListener::bind((args.host.as_str(), args.port))
         .map_err(|e| unmet(format!("cannot listen on {}:{}: {e}", args.host, args.port)))?;
@@ -273,8 +281,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             "warning: listening on {addr}, which is not a loopback address. The server has no authentication: everyone who can reach it can use the model."
         );
     }
-    if let Some(input) = qwen4_run::detect(&args.model.model) {
-        qwen4_run::refuse_gpu_number(&args.model)?;
+    if let Some(input) = qwen4_input {
         return qwen4::run(args, input, listener).await;
     }
     if args.qwen4.read_ahead() != crate::ReadAheadArg::Off {
