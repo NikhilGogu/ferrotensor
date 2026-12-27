@@ -46,8 +46,17 @@ fn the_best_values_of_a_row_are_found_with_the_sum_of_the_row() {
         logits[2 * size + 1] = -900.0;
         let t = UnifiedTensor::new(&ctx, &logits, &[asks.len(), size]);
         let out = engine.top_logits(&ctx, &t, &asks, cap).unwrap();
-        let rows = TopRow::parse(&pollster::block_on(out.to_vec(&ctx)).unwrap());
+        let raw_words = pollster::block_on(out.to_vec(&ctx)).unwrap();
+        let best_rows = TopRow::parse_best(&raw_words);
+        let rows = TopRow::parse(&raw_words);
         assert_eq!(rows.len(), asks.len());
+        for (best, row) in best_rows.iter().zip(&rows) {
+            assert_eq!(
+                best.map(|b| (b.0, b.1)),
+                row.as_ref().map(|r| r.entries[0]),
+                "{size}"
+            );
+        }
         for ((row, ask), logits) in rows.iter().zip(&asks).zip(logits.chunks(size)) {
             let row = row.as_ref().unwrap();
             let capped = |x: f64| cap.map_or(x, |c| f64::from(c) * (x / f64::from(c)).tanh());

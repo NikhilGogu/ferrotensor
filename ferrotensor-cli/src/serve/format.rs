@@ -294,6 +294,10 @@ impl ChatFormat {
 pub(super) struct Schemas(HashMap<String, HashMap<String, String>>);
 
 impl Schemas {
+    pub(super) fn from_map(map: HashMap<String, HashMap<String, String>>) -> Self {
+        Self(map)
+    }
+
     fn from_tools(tools: &[Value]) -> Self {
         let mut functions = HashMap::new();
         for tool in tools {
@@ -365,6 +369,10 @@ struct Detokenizer {
     /// How many of them are there for their effect on the ones after them, and their
     /// text is out already.
     before: usize,
+    /// Bytes after `old.len()` already emitted while trailing incomplete bytes wait.
+    emitted_after_before: usize,
+    /// Whether the latest decode ended with incomplete UTF-8 (`U+FFFD`).
+    incomplete: bool,
 }
 
 impl Detokenizer {
@@ -375,22 +383,41 @@ impl Detokenizer {
         self.ids.push(id);
         let old = tokenizer.decode(&self.ids[..self.before])?;
         let new = tokenizer.decode(&self.ids)?;
-        if new.ends_with('\u{FFFD}') && self.ids.len() - self.before < 8 {
-            return Ok(String::new());
+        let stable = new.trim_end_matches('\u{FFFD}');
+        self.incomplete = new.len() > stable.len();
+        let start = old.len() + self.emitted_after_before;
+        let added = if stable.len() > start && stable.is_char_boundary(start) {
+            let piece = stable[start..].to_owned();
+            self.emitted_after_before += piece.len();
+            piece
+        } else {
+            String::new()
+        };
+        if !self.incomplete {
+            self.ids.drain(..self.before);
+            self.before = self.ids.len();
+            self.emitted_after_before = 0;
         }
-        let added = new.get(old.len()..).unwrap_or_default().to_owned();
-        self.ids.drain(..self.before);
-        self.before = self.ids.len();
         Ok(added)
     }
 
-    /// Text that never became a whole character.
-    fn finish(&mut self, tokenizer: &Tokenizer) -> Result<String, String> {
-        let old = tokenizer.decode(&self.ids[..self.before])?;
-        let new = tokenizer.decode(&self.ids)?;
-        (self.ids, self.before) = (Vec::new(), 0);
-        Ok(new.get(old.len()..).unwrap_or_default().to_owned())
+    /// Flushes a single replacement character if the reply stopped mid-character.
+    fn finish(&mut self) -> String {
+        let tail = if self.incomplete {
+            "\u{FFFD}".to_owned()
+        } else {
+            String::new()
+        };
+        *self = Self::default();
+        tail
     }
+}
+
+/// Special tag token re-inserted verbatim when the tokenizer omits it during decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SpecialTag {
+    pub(super) id: u32,
+    pub(super) text: &'static str,
 }
 
 /// Splits the tokens of a reply into [`Piece`]s.
@@ -398,6 +425,7 @@ pub(super) struct ReplyReader {
     tokenizer: Arc<Tokenizer>,
     text: Detokenizer,
     schemas: Schemas,
+    special: Vec<SpecialTag>,
     state: State,
 }
 
@@ -414,7 +442,28 @@ impl ReplyReader {
             tokenizer: Arc::clone(tokenizer),
             text: Detokenizer::default(),
             schemas: Schemas::default(),
+            special: Vec::new(),
             state: State::Plain,
+        }
+    }
+
+    /// A reader that parses `<think>` reasoning and `<tool_call>` blocks while
+    /// preserving any token IDs in `special` that the tokenizer drops on decode.
+    pub(super) fn tagged(
+        tokenizer: &Arc<Tokenizer>,
+        schemas: Schemas,
+        special: Vec<SpecialTag>,
+    ) -> Self {
+        Self {
+            tokenizer: Arc::clone(tokenizer),
+            text: Detokenizer::default(),
+            schemas,
+            special,
+            state: State::Tagged(Tagged {
+                inside: Inside::Text,
+                held: String::new(),
+                trim: true,
+            }),
         }
     }
 
@@ -426,6 +475,12 @@ impl ReplyReader {
                 Ok(plain(text))
             }
             State::Tagged(tagged) => {
+                if let Some(tag) = self.special.iter().find(|tag| tag.id == id) {
+                    let rest = self.text.finish();
+                    let mut pieces = tagged.push(&rest, &self.schemas);
+                    pieces.extend(tagged.push(tag.text, &self.schemas));
+                    return Ok(pieces);
+                }
                 let text = self.text.push(&self.tokenizer, id)?;
                 Ok(tagged.push(&text, &self.schemas))
             }
@@ -435,7 +490,7 @@ impl ReplyReader {
                     let text = self.text.push(&self.tokenizer, id)?;
                     return Ok(messages.push(&text));
                 }
-                let rest = self.text.finish(&self.tokenizer)?;
+                let rest = self.text.finish();
                 let mut pieces = messages.push(&rest);
                 pieces.extend(messages.control(id, &self.schemas));
                 Ok(pieces)
@@ -445,7 +500,7 @@ impl ReplyReader {
 
     /// Ends the reply and returns what was held back.
     pub(super) fn finish(&mut self) -> Result<Vec<Piece>, String> {
-        let rest = self.text.finish(&self.tokenizer)?;
+        let rest = self.text.finish();
         Ok(match &mut self.state {
             State::Plain => plain(rest),
             State::Tagged(tagged) => {

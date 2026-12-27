@@ -3,10 +3,7 @@
 
 use super::format::ChatFormat;
 use super::{Activations, ServeArgs};
-use crate::{
-    adapter_metadata, build_model, load_base, loaded_line, model_id, open_device, restore_adapter,
-    unmet, Result,
-};
+use crate::{build_with_adapter, load_base, model_id, open_device, unmet, Result};
 use ferrotensor_backend::{ComputeEngine, KernelTiming, WgpuContext};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::muse_draft::DraftedMuse;
@@ -161,12 +158,8 @@ type Loaded = (
 async fn load_llama(args: &ServeArgs) -> Result<Loaded> {
     refuse(args, "this model")?;
     let base = load_base(&args.model, KernelTiming::Off).await?;
-    let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let model = build_model(&base, meta.as_ref(), false)?;
-    if let Some(path) = &args.lora {
-        let n = restore_adapter(&base, &model, path)?;
-        eprintln!("{}", loaded_line(path, n, meta.as_ref()));
-    }
+    base.engine.enable_inference_coop_quant();
+    let model = build_with_adapter(&base, args.lora.as_deref())?;
     let crate::Loaded {
         ctx,
         engine,
@@ -201,6 +194,7 @@ async fn load_qwen35(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
     let mut weights = WeightsContext::new();
     weights.load_model_dir(dir)?;
     let (ctx, engine) = open_device(&args.model, KernelTiming::Off).await?;
+    engine.enable_inference_coop_quant();
     eprintln!("device: {}", ctx.adapter_info());
     eprintln!(
         "model:  {} ({} layers, hidden {}, vocab {})",
@@ -227,6 +221,7 @@ async fn open_places(numbers: &[usize]) -> Result<Vec<Place>> {
     for &number in numbers {
         let ctx = Arc::new(WgpuContext::try_new_at(number, KernelTiming::Off).await?);
         let engine = Arc::new(ComputeEngine::new(&ctx));
+        engine.enable_inference_coop_quant();
         places.push(Place { ctx, engine });
     }
     Ok(places)
@@ -275,6 +270,7 @@ async fn load_muse(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
         return Ok((Box::new(model), ctx, engine, tokenizer, config));
     }
     let (ctx, engine) = open_device(&args.model, KernelTiming::Off).await?;
+    engine.enable_inference_coop_quant();
     eprintln!("device: {}", ctx.adapter_info());
     eprintln!("{model_line}");
     let model = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config.clone())

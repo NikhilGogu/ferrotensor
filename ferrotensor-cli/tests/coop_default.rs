@@ -167,7 +167,19 @@ fn info_check_runs_the_coop_checks() {
         .iter()
         .filter(|c| c["name"].as_str().is_some_and(|n| n.contains("coop")))
         .collect();
-    assert!(coop.len() >= 3, "coop checks missing: {checks:?}");
+    assert!(coop.len() >= 5, "coop checks missing: {checks:?}");
+    for needle in [
+        "coop matmul routed",
+        "coop matmul split-K",
+        "coop matmul q4",
+        "coop matmul q8",
+    ] {
+        assert!(
+            coop.iter()
+                .any(|c| c["name"].as_str().is_some_and(|n| n.contains(needle))),
+            "missing {needle} in {coop:?}"
+        );
+    }
     assert!(
         coop.iter().all(|c| c["passed"] == true),
         "a coop check failed: {coop:?}"
@@ -336,6 +348,8 @@ fn training_turns_the_coop_kernels_off_after_skipped_steps() {
         stderr.contains("cooperative-matrix kernels are off from now on"),
         "{stderr}"
     );
+    assert!(stderr.contains("FERROTENSOR_COOP_QUANT=0"), "{stderr}");
+    assert!(stderr.contains("slower"), "{stderr}");
     assert!(stderr.contains("FERROTENSOR_EXPERIMENTAL=0"), "{stderr}");
     let scaler = &summary["loss_scaler"];
     assert!(
@@ -401,6 +415,8 @@ fn an_f16_overflow_in_a_speculative_verify_pass_reruns_it_on_the_f32_kernels() {
         guarded["f16_overflows"].as_u64() > Some(0),
         "a verify pass of 32 rows should overflow f16: {guarded}"
     );
+    assert!(stderr.contains("FERROTENSOR_COOP_QUANT=0"), "{stderr}");
+    assert!(stderr.contains("slower"), "{stderr}");
     assert!(stderr.contains("FERROTENSOR_EXPERIMENTAL=0"), "{stderr}");
     assert_eq!(scalar["f16_overflows"], 0, "{scalar}");
     assert_eq!(
@@ -497,5 +513,140 @@ fn refused_self_check_overrules_calibration_in_tune_and_train() {
     assert!(
         summary.get("loss_scaler").is_none(),
         "refused self-check must keep coop kernels off despite cached calibration: {summary}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn q4_generate_uses_coop_by_default_and_reruns_overflow_on_f32_while_train_stays_off() {
+    let cache = common::TempDir::new("coop-q4-default");
+    if !runs_by_default(
+        "q4_generate_uses_coop_by_default_and_reruns_overflow_on_f32_while_train_stays_off",
+        cache.path(),
+    ) {
+        return;
+    }
+    let model = common::TempDir::new("coop-q4-overflow-model");
+    common::write_tiny_llama_with_mlp0_norm(model.path(), 8.0e4);
+    common::write_tiny_tokenizer(model.path());
+    let prompt = long_prompt();
+    let run_gen = |quant_env: Option<&str>, extra: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+        command
+            .args([
+                "generate",
+                "--model",
+                s(model.path()),
+                "--q4-weights",
+                "--q4-group",
+                "16",
+                "--raw",
+                "--prompt",
+                &prompt,
+                "--max-new-tokens",
+                "6",
+                "--json",
+            ])
+            .args(extra)
+            .env(
+                "FERROTENSOR_AUTOTUNE_CACHE",
+                cache.path().join("autotune.txt"),
+            )
+            .env_remove(EXPERIMENTAL);
+        match quant_env {
+            Some(v) => command.env("FERROTENSOR_COOP_QUANT", v),
+            None => command.env_remove("FERROTENSOR_COOP_QUANT"),
+        };
+        let out = command.output().expect("run q4 generate");
+        (json(&out), text(&out.stderr))
+    };
+    let (auto_q4, stderr_q4) = run_gen(None, &["--temperature", "0"]);
+    let (off_q4, _) = run_gen(Some("0"), &["--temperature", "0"]);
+    assert!(
+        auto_q4["f16_overflows"].as_u64() > Some(0),
+        "default inference should enable Q4 coop and catch the overflow: {auto_q4}"
+    );
+    assert!(
+        stderr_q4.contains("FERROTENSOR_COOP_QUANT=0"),
+        "{stderr_q4}"
+    );
+    assert!(stderr_q4.contains("slower"), "{stderr_q4}");
+    assert_eq!(off_q4["f16_overflows"], 0, "{off_q4}");
+    assert_eq!(
+        auto_q4["text"], off_q4["text"],
+        "the repeated step must match the f32 Q4 answer"
+    );
+
+    // Seeded non-zero temperature must not consume a second random draw on repeat.
+    let (sampled_auto, _) = run_gen(None, &["--temperature", "0.8", "--seed", "7"]);
+    let (sampled_off, _) = run_gen(Some("0"), &["--temperature", "0.8", "--seed", "7"]);
+    assert!(sampled_auto["f16_overflows"].as_u64() > Some(0));
+    assert_eq!(
+        sampled_auto["text"], sampled_off["text"],
+        "seeded sampling after an overflow repeat must match the f32 draw"
+    );
+
+    // Uncached generate (--no-kv-cache) must guard both prefill and decode steps.
+    let (nocache_auto, _) = run_gen(None, &["--temperature", "0", "--no-kv-cache"]);
+    let (nocache_off, _) = run_gen(Some("0"), &["--temperature", "0", "--no-kv-cache"]);
+    assert!(nocache_auto["f16_overflows"].as_u64() > Some(0));
+    assert_eq!(
+        nocache_auto["text"], nocache_off["text"],
+        "uncached generate must repeat on overflow and match f32"
+    );
+
+    // Training with FERROTENSOR_COOP_QUANT unset keeps Q4 coop off (0 overflows
+    // because only layer 0's Q4 MLP sees 8.0e4), while =1 forces Q4 coop on.
+    let run_train = |tag: &str, quant_env: Option<&str>| {
+        let out_dir = common::TempDir::new(tag);
+        let data = out_dir.path().join("tokens.bin");
+        common::write_token_bin(&data, 512);
+        let mut train_cmd = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+        train_cmd
+            .args([
+                "train",
+                "--model",
+                s(model.path()),
+                "--q4-weights",
+                "--q4-group",
+                "16",
+                "--data",
+                s(&data),
+                "--task",
+                "pretrain",
+                "--seq-len",
+                "64",
+                "--out",
+                s(out_dir.path()),
+                "--max-steps",
+                "2",
+                "--grad-accum",
+                "1",
+                "--batch-size",
+                "1",
+                "--lora-rank",
+                "4",
+                "--json",
+            ])
+            .env(
+                "FERROTENSOR_AUTOTUNE_CACHE",
+                cache.path().join("autotune.txt"),
+            )
+            .env_remove(EXPERIMENTAL);
+        match quant_env {
+            Some(v) => train_cmd.env("FERROTENSOR_COOP_QUANT", v),
+            None => train_cmd.env_remove("FERROTENSOR_COOP_QUANT"),
+        };
+        json(&train_cmd.output().expect("run q4 train"))
+    };
+    let train_default = run_train("coop-q4-train-default", None);
+    assert_eq!(
+        train_default["loss_scaler"]["f16_overflows"], 0,
+        "training with FERROTENSOR_COOP_QUANT unset must keep Q4 coop off: {train_default}"
+    );
+    let train_forced = run_train("coop-q4-train-forced", Some("1"));
+    assert!(
+        train_forced["loss_scaler"]["f16_overflows"].as_u64() > Some(0),
+        "FERROTENSOR_COOP_QUANT=1 must force Q4 coop on during training: {train_forced}"
     );
 }

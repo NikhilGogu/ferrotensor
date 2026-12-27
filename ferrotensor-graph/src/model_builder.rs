@@ -53,7 +53,7 @@ use ferrotensor_loader::{Lfm2Config, WeightsContext};
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
-mod qwen35;
+pub(crate) mod qwen35;
 
 pub use crate::family::Architecture;
 
@@ -1164,9 +1164,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let info = self
             .weights
             .get_tensor_metadata(name)
-            .map_err(|e| BuildError(format!("{name}: {e}")))?;
+            .map_err(|e| BuildError::Other(format!("{name}: {e}")))?;
         if info.dtype != dtype {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{name} is {:?}, expected {dtype:?}",
                 info.dtype
             )));
@@ -1174,7 +1174,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let mut out = (Vec::new(), Vec::new());
         self.weights
             .read_bytes(name, |b, shape| out = (b.to_vec(), shape.to_vec()))
-            .map_err(|e| BuildError(format!("{name}: {e}")))?;
+            .map_err(|e| BuildError::Other(format!("{name}: {e}")))?;
         Ok(out)
     }
 
@@ -1192,13 +1192,13 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let (scales, s_shape) = self.muse_bytes(&format!("{prefix}.weight_scale"), f16)?;
         let (offsets, o_shape) = self.muse_bytes(&format!("{prefix}.weight_offset"), f16)?;
         let [n, half_k] = shape[..] else {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{packed} has shape {shape:?}, expected [n, k / 2]"
             )));
         };
         let k = half_k * 2;
         if s_shape != [n, k / INT4_GROUP] || o_shape != s_shape || !k.is_multiple_of(INT4_GROUP) {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{prefix}: scales {s_shape:?} and zero points {o_shape:?} do not fit codes {shape:?} in groups of {INT4_GROUP}"
             )));
         }
@@ -1212,13 +1212,13 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let Some((codes, scales, offsets, k, n)) = self.muse_int4(prefix)? else {
             return self.build_linear(prefix, module_name, seed);
         };
-        let group = Q4Group::new(INT4_GROUP).map_err(|e| BuildError(e.to_string()))?;
+        let group = Q4Group::new(INT4_GROUP).map_err(|e| BuildError::Other(e.to_string()))?;
         let words =
             ferrotensor_backend::q4::pack_fractional_bytes(&codes, &scales, &offsets, k, n, group)
-                .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+                .map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
         let weight = self
             .q4_weight(&words, [k, n], group)
-            .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+            .map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
         Ok(Linear::new(self.wrap(self.with_activations(weight))))
     }
 
@@ -1251,7 +1251,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// with the output columns in that order; `None` when one of them is not
     /// INT4 or the whole takes more than `max_binding` bytes.
     fn muse_joined(&self, prefixes: &[String], max_binding: usize) -> Result<Option<Linear>> {
-        let failed = |e: String| BuildError(format!("{}: {e}", prefixes.join(", ")));
+        let failed = |e: String| BuildError::Other(format!("{}: {e}", prefixes.join(", ")));
         let group = Q4Group::new(INT4_GROUP).map_err(|e| failed(e.to_string()))?;
         let (mut codes, mut scales, mut offsets) = (Vec::new(), Vec::new(), Vec::new());
         let (mut inputs, mut outputs) = (0, 0);
@@ -1286,7 +1286,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let Some((codes, scales, offsets, k, n)) = self.muse_int4("lm_head")? else {
             return Ok(vec![self.build_linear("lm_head", "lm_head", 1 << 20)?]);
         };
-        let failed = |e: String| BuildError(format!("lm_head: {e}"));
+        let failed = |e: String| BuildError::Other(format!("lm_head: {e}"));
         let group = Q4Group::new(INT4_GROUP).map_err(|e| failed(e.to_string()))?;
         let row_bytes = ferrotensor_backend::q4::packed_words(k, 1, group) * 4;
         let rows = (max_binding / row_bytes).clamp(1, n.max(1));
@@ -1374,7 +1374,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// As [`build_muse`](Self::build_muse), and when the model has no such layers.
     pub fn build_muse_part(self, muse: &MuseTextConfig, layers: Range<usize>) -> Result<MuseModel> {
         if layers.is_empty() || layers.end > self.config.num_hidden_layers {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "a model of {} layers has no layers {layers:?}",
                 self.config.num_hidden_layers
             )));
@@ -1401,7 +1401,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             || !head_dim.is_multiple_of(2)
             || !n_heads.is_multiple_of(num_kv_heads.max(1))
         {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "Muse attention of {n_heads} heads, {num_kv_heads} key-value heads of {head_dim} is not supported"
             )));
         }
@@ -1411,7 +1411,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let centered = |name: &str, eps: f32| -> Result<RMSNorm> {
             let (w, shape) = self.read(name)?;
             if shape != [hidden] {
-                return Err(BuildError(format!(
+                return Err(BuildError::Other(format!(
                     "{name} has shape {shape:?}, expected [{hidden}]"
                 )));
             }
@@ -1565,7 +1565,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             if got == want {
                 return Ok(());
             }
-            Err(BuildError(format!(
+            Err(BuildError::Other(format!(
                 "{name} has shape {got:?}, expected {want:?}"
             )))
         };
@@ -1575,7 +1575,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let int4 = |names: &[String], want: [usize; 2]| -> Result<Linear> {
             let name = names.join(", ");
             let weight = self.muse_joined(names, limit)?.ok_or_else(|| {
-                BuildError(format!(
+                BuildError::Other(format!(
                     "{name}: not INT4, or more than the {limit} bytes this device binds at once"
                 ))
             })?;
@@ -1665,6 +1665,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 head_dim,
                 window: u32::try_from(draft.sliding_window).ok(),
                 device: 0,
+                draft: false,
+                page_aux_f32: 0,
+                aux_group_tokens: 0,
             },
             eps: c.norm_eps,
             fc: int4(
@@ -1693,7 +1696,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             .collect();
         unread.sort_unstable();
         if !unread.is_empty() {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "the draft head does not read {}",
                 unread.join(", ")
             )));

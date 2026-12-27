@@ -11,7 +11,7 @@
 //! that starts alike.
 
 use super::drafting::{Curve, Drafted, Drafting};
-use super::format::{ChatFormat, Piece, Prompted, ReplyReader};
+use super::format::{ChatFormat, Piece, Prompted, ReplyReader, Schemas, SpecialTag};
 use super::{
     fit_reply, send_api_error, ApiError, ApiResult, ChatRequest, IdGenerator, ReplyTransport,
     CLIENT_CHECK_TOKENS, QUEUE_DEPTH, REPLY_WRITE_TIMEOUT,
@@ -117,6 +117,8 @@ pub(super) struct Desk {
     builtin: Option<ChatTemplate>,
     /// The token that starts a turn, if the model has one.
     turn: Option<u32>,
+    /// Qwen4 tagged reply marker tokens when using the Qwen4 chat template.
+    qwen4_tags: Option<Vec<SpecialTag>>,
     /// The most positions of a conversation.
     context: usize,
     ids: IdGenerator,
@@ -137,17 +139,23 @@ impl Desk {
             format,
             builtin,
             turn,
+            qwen4_tags: None,
             context,
             ids,
         }
     }
 
+    pub(super) fn with_qwen4(mut self, tags: Vec<SpecialTag>) -> Self {
+        self.qwen4_tags = Some(tags);
+        self
+    }
+
     fn encode(&self, prompt: &str) -> ApiResult<Vec<u32>> {
-        // A released template writes the first token of the prompt itself.
-        let ids = match (&self.format, self.builtin) {
-            (Some(_), _) => self.tokenizer.encode_continuation(prompt),
-            (None, Some(t)) => self.tokenizer.encode_templated(t, prompt),
-            (None, None) => self.tokenizer.encode(prompt),
+        // A released template or the Qwen4 template writes the start token itself.
+        let ids = match (&self.format, self.builtin, self.qwen4_tags.is_some()) {
+            (Some(_), _, _) | (_, _, true) => self.tokenizer.encode_continuation(prompt),
+            (None, Some(t), false) => self.tokenizer.encode_templated(t, prompt),
+            (None, None, false) => self.tokenizer.encode(prompt),
         };
         ids.map_err(|e| ApiError::new(500, e))
     }
@@ -201,9 +209,17 @@ impl Desk {
             text: request.prompt.clone(),
             schemas: request.tools.clone(),
         };
-        let reader = match &self.format {
-            Some(format) => format.reader(&prompted, &self.tokenizer),
-            None => ReplyReader::plain(&self.tokenizer),
+        let reader = match (&self.format, &self.qwen4_tags) {
+            (Some(format), _) => format.reader(&prompted, &self.tokenizer),
+            (None, Some(tags)) => {
+                let schemas = request
+                    .schemas
+                    .clone()
+                    .map(|s| Schemas::from_map(s.into_map()))
+                    .unwrap_or_default();
+                ReplyReader::tagged(&self.tokenizer, schemas, tags.clone())
+            }
+            (None, None) => ReplyReader::plain(&self.tokenizer),
         };
         let transport = ReplyTransport::open(&mut stream, request, self.ids.next());
         let written = transport.and_then(|transport| {
@@ -417,8 +433,10 @@ impl Floor<'_> {
         }
         self.cache.finish(sequence);
         self.drafting = match self.model.drafter() {
-            Some(drafter) => Some(self.time(drafter)?),
-            None => None,
+            Some(drafter) if self.shares.conversations >= drafter.min_active_replies() => {
+                Some(self.time(drafter)?)
+            }
+            _ => None,
         };
         Ok(())
     }
@@ -434,9 +452,35 @@ impl Floor<'_> {
                 Err(_) => break,
             }
         }
+        if !sequences.is_empty() {
+            let ask = TopAsk {
+                values: 1,
+                temperature: 1.0,
+            };
+            let asks = vec![ask; sequences.len()];
+            let mut parts: Vec<Part<'_>> = sequences
+                .iter_mut()
+                .map(|sequence| Part {
+                    sequence,
+                    ids: &[0],
+                    logits: Wanted::Last,
+                })
+                .collect();
+            self.forward(&mut parts, &asks)?;
+            drop(parts);
+            for sequence in &mut sequences {
+                self.cache
+                    .advance_model(self.model, self.engine, sequence, &[0])?;
+            }
+            self.model.clear_verification_scratch();
+        }
         let (mut pass, most) = (Curve::default(), sequences.len());
+        let min_replies = drafter.min_active_replies().max(1);
         let blocks = std::iter::successors(Some(1), |n| Some(2 * n));
-        for n in blocks.take_while(|n| *n <= most) {
+        for n in blocks
+            .take_while(|n| *n <= most)
+            .filter(|n| *n >= min_replies)
+        {
             let mut one = || {
                 let mut blocks: Vec<_> = sequences[..n].iter_mut().map(|s| (s, 0)).collect();
                 self.propose_for(drafter, &mut blocks).map(|_| ())
@@ -513,6 +557,7 @@ impl Floor<'_> {
     /// # Errors
     /// `error`, when the device is `lost` or does not even give back a number.
     fn give_up(&mut self, running: &mut Vec<Running>, error: &str, lost: bool) -> Result<()> {
+        self.model.clear_verification_scratch();
         let probe = || {
             let one = UnifiedTensor::from_u32(self.ctx, &[1], &[1]);
             pollster::block_on(one.to_vec(self.ctx))
@@ -666,17 +711,27 @@ impl Floor<'_> {
     ) -> Result<Vec<Vec<Proposal>>> {
         let last: Vec<u32> = blocks.iter().map(|(_, id)| *id).collect();
         let out = self.cache.draft(drafter, self.engine, blocks)?;
+        if out.is_empty() {
+            return Ok(vec![Vec::new(); last.len()]);
+        }
         let routed = self.engine.coop_matmul_active();
         let counter = self.engine.coop_overflow_counter().filter(|_| routed);
         let read: Vec<&UnifiedTensor> = out.iter().chain(counter).collect();
         let mut read = pollster::block_on(UnifiedTensor::read_many(self.ctx, &read))?;
         if counter.is_some() {
-            let count = read.pop().unwrap_or_default();
-            let count = count.first().map_or(0, |v| v.to_bits());
+            let count = read
+                .pop()
+                .ok_or("missing cooperative-matrix overflow counter readback")?;
+            let count = count
+                .first()
+                .ok_or("empty cooperative-matrix overflow counter readback")?
+                .to_bits();
             if count != self.overflows {
-                // A pass changes nothing that the model reads, so its proposals go and
-                // everything else stays.
+                // Disable cooperative matrices so later steps stay in f32, discard
+                // the draft pages touched by this pass, and drop its proposals.
+                crate::coop_overflowed(self.engine, u64::from(count - self.overflows));
                 self.overflows = count;
+                self.cache.discard_draft(drafter, blocks);
                 return Ok(vec![Vec::new(); last.len()]);
             }
         }
@@ -692,6 +747,9 @@ impl Floor<'_> {
         let (Some(drafter), Some(drafting)) = (self.model.drafter(), &mut self.drafting) else {
             return Ok(proposals);
         };
+        if replies < drafter.min_active_replies() {
+            return Ok(proposals);
+        }
         let (mut who, mut blocks) = (Vec::new(), Vec::new());
         for (i, run) in running.iter_mut().enumerate() {
             if let Some(last) = run.last.filter(|_| writes(run) && run.room() > 0) {
@@ -824,7 +882,15 @@ impl Floor<'_> {
                 }
             }
             if *wanted == Wanted::All {
-                self.cache.advance(&mut run.sequence, &ids[..new.len()]);
+                if let Err(e) = self.cache.advance_model(
+                    self.model,
+                    self.engine,
+                    &mut run.sequence,
+                    &ids[..new.len()],
+                ) {
+                    self.model.clear_verification_scratch();
+                    return Err(e.into());
+                }
                 let checked = &proposals[*i];
                 let right = new.len() - 1;
                 run.end.accepted += right;
@@ -842,6 +908,7 @@ impl Floor<'_> {
             }
             tokens.push((*i, new));
         }
+        self.model.clear_verification_scratch();
         Ok(tokens)
     }
 
@@ -880,8 +947,13 @@ impl Floor<'_> {
             let read: Vec<&UnifiedTensor> = top.iter().chain(counter).collect();
             let mut read = pollster::block_on(UnifiedTensor::read_many(self.ctx, &read))?;
             if counter.is_some() {
-                let count = read.pop().unwrap_or_default();
-                let count = count.first().map_or(0, |v| v.to_bits());
+                let count = read
+                    .pop()
+                    .ok_or("missing cooperative-matrix overflow counter readback")?;
+                let count = count
+                    .first()
+                    .ok_or("empty cooperative-matrix overflow counter readback")?
+                    .to_bits();
                 if count != self.overflows {
                     // The step wrote what it could not compute; run again on the f32
                     // kernels, it writes the same places.
@@ -905,6 +977,7 @@ impl Floor<'_> {
         if let Some(cap) = self.model.logit_cap() {
             values.iter_mut().for_each(|x| *x = cap * (*x / cap).tanh());
         }
+        ferrotensor_graph::qwen4::reject_nan_logits(&values).map_err(|e| e.0)?;
         Ok(values)
     }
 
@@ -989,11 +1062,14 @@ mod tests {
     const BLOCK: usize = 8;
     const STOP: u32 = 3;
 
-    /// How a step fails: the model says so, or the device refuses something.
+    /// How a step fails: the model says so, the device refuses something, or a
+    /// cooperative-matrix staging tile overflows `f16` (in the main or draft pass).
     #[derive(Clone, Copy)]
     enum Fault {
         Said,
         Device,
+        CoopOverflow,
+        DraftCoopOverflow,
     }
 
     /// A model whose next token depends on the last one and its position alone, and a
@@ -1003,20 +1079,31 @@ mod tests {
         /// Whether it has a layer that keeps a state of the whole sequence.
         states: bool,
         head: bool,
+        min_replies: usize,
         /// The step that fails, and how.
         fault: Option<(usize, Fault)>,
         steps: Cell<usize>,
         passes: Cell<usize>,
     }
 
-    fn logits(id: u32, position: u32) -> Vec<f32> {
-        let mut s = u64::from(id) << 32 | u64::from(position);
+    fn logits_with_state(id: u32, position: u32, state_hash: u32) -> Vec<f32> {
+        let mut s = (u64::from(id) << 32 | u64::from(position)) ^ (u64::from(state_hash) << 16);
         let mut next = || {
-            s = s.wrapping_mul(6_364_136_223_846_793_005) + 1_442_695_040_888_963_407;
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             ((s >> 40) % 1000) as f32 / 100.0
         };
         next();
         (0..VOCAB).map(|_| next()).collect()
+    }
+
+    fn fold_state(acc: u32, id: u32) -> u32 {
+        acc.wrapping_mul(16_777_619) ^ id.wrapping_add(0x9e37_79b9)
+    }
+
+    fn logits(id: u32, position: u32) -> Vec<f32> {
+        logits_with_state(id, position, 0)
     }
 
     impl PagedModel for Known {
@@ -1031,6 +1118,9 @@ mod tests {
                 head_dim: 8,
                 window: None,
                 device: 0,
+                draft: false,
+                page_aux_f32: 0,
+                aux_group_tokens: 0,
             }])
         }
 
@@ -1041,12 +1131,13 @@ mod tests {
 
         fn forward_step(
             &self,
-            _: &ComputeEngine,
+            engine: &ComputeEngine,
             ids: &[u32],
             step: Step<'_>,
             outputs: &[u32],
         ) -> std::result::Result<Tensor, String> {
             self.steps.set(self.steps.get() + 1);
+            let mut poisoned = false;
             match self.fault.filter(|(step, _)| *step == self.steps.get()) {
                 Some((_, Fault::Said)) => return Err("this step is not to be".to_string()),
                 Some((_, Fault::Device)) => {
@@ -1059,9 +1150,70 @@ mod tests {
                         mapped_at_creation: false,
                     });
                 }
-                None => {}
+                Some((_, Fault::CoopOverflow)) => {
+                    if engine.coop_quant_active() {
+                        let counter = engine
+                            .coop_overflow_counter()
+                            .expect("active coop engine has overflow counter");
+                        self.ctx
+                            .queue
+                            .write_buffer(counter.buffer(), 0, &1u32.to_le_bytes());
+                        poisoned = true;
+                    }
+                }
+                Some((_, Fault::DraftCoopOverflow)) | None => {}
             }
-            let row = |row: &u32| logits(ids[*row as usize], step.positions[*row as usize]);
+            // When stateful, read the prior recurrent state from `span.from`, fold
+            // every token of the span into it, and write the updated state (or NaN
+            // on overflow) to `span.to`. Any repeat bug that reads a spoiled `from`
+            // produces NaN/wrong logits immediately.
+            let mut row_states = vec![0u32; ids.len()];
+            let mut spoiled = vec![false; ids.len()];
+            if self.states {
+                let st = step.state(0)?;
+                let state_buf = &st.state[0];
+                let width = state_buf.shape[1];
+                let host =
+                    pollster::block_on(state_buf.to_vec(&self.ctx)).map_err(|e| e.to_string())?;
+                let mut cursor = 0usize;
+                for span in st.rows.spans() {
+                    let (mut acc, bad) = match span.from {
+                        None => (1u32, false),
+                        Some(from) => {
+                            let val = host[from as usize * width];
+                            if val.is_nan() {
+                                (0u32, true)
+                            } else {
+                                (val.to_bits(), false)
+                            }
+                        }
+                    };
+                    for r in 0..span.rows {
+                        acc = fold_state(acc, ids[cursor + r]);
+                        row_states[cursor + r] = acc;
+                        spoiled[cursor + r] = bad;
+                    }
+                    let word = if poisoned || bad {
+                        f32::NAN.to_bits()
+                    } else {
+                        acc
+                    };
+                    self.ctx.queue.write_buffer(
+                        state_buf.buffer(),
+                        (span.to as usize * width * 4) as u64,
+                        &word.to_le_bytes(),
+                    );
+                    cursor += span.rows;
+                }
+            }
+            let row = |row: &u32| {
+                let idx = *row as usize;
+                if poisoned || spoiled[idx] {
+                    vec![f32::NAN; VOCAB]
+                } else {
+                    logits_with_state(ids[idx], step.positions[idx], row_states[idx])
+                }
+            };
             // A step without logits still gives a tensor.
             let rows = if outputs.is_empty() { &[0] } else { outputs };
             let values: Vec<f32> = rows.iter().flat_map(row).collect();
@@ -1079,18 +1231,78 @@ mod tests {
             BLOCK
         }
 
+        fn min_active_replies(&self) -> usize {
+            self.min_replies
+        }
+
         fn layers(&self) -> Range<usize> {
             0..1
         }
 
         fn draft_step(
             &self,
-            _: &ComputeEngine,
+            engine: &ComputeEngine,
             last: &[u32],
             step: Step<'_>,
         ) -> std::result::Result<Vec<UnifiedTensor>, String> {
             self.passes.set(self.passes.get() + 1);
             assert_eq!(step.positions.len(), last.len() * BLOCK);
+            if let Some((_, Fault::DraftCoopOverflow)) =
+                self.fault.filter(|(pass, _)| *pass == self.passes.get())
+            {
+                if engine.coop_quant_active() {
+                    let layer = step.layer(0);
+                    let head_dim = 8usize;
+                    let nan_bytes: Vec<u8> =
+                        (0..head_dim).flat_map(|_| f32::NAN.to_le_bytes()).collect();
+                    for span in layer.rows.spans() {
+                        for r in 0..span.rows {
+                            let pos = span.position + r;
+                            let page_idx = pos / ferrotensor_backend::PAGE - span.first_page;
+                            let place = span.pages[page_idx] as usize;
+                            let in_page = pos % ferrotensor_backend::PAGE;
+                            let off = ((place * ferrotensor_backend::PAGE + in_page) * head_dim * 4)
+                                as u64;
+                            self.ctx
+                                .queue
+                                .write_buffer(layer.cache.key.buffer(), off, &nan_bytes);
+                            self.ctx.queue.write_buffer(
+                                layer.cache.value.buffer(),
+                                off,
+                                &nan_bytes,
+                            );
+                        }
+                    }
+                    let counter = engine
+                        .coop_overflow_counter()
+                        .expect("active coop engine has overflow counter");
+                    self.ctx
+                        .queue
+                        .write_buffer(counter.buffer(), 0, &1u32.to_le_bytes());
+                }
+            } else if matches!(self.fault, Some((1, Fault::DraftCoopOverflow)))
+                && self.passes.get() == 2
+            {
+                let layer = step.layer(0);
+                let head_dim = 8usize;
+                for buf in [&layer.cache.key, &layer.cache.value] {
+                    let vals =
+                        pollster::block_on(buf.to_vec(&self.ctx)).map_err(|e| e.to_string())?;
+                    for span in layer.rows.spans() {
+                        let page_idx = span.position / ferrotensor_backend::PAGE - span.first_page;
+                        let place = span.pages[page_idx] as usize;
+                        let in_page = span.position % ferrotensor_backend::PAGE;
+                        let start = (place * ferrotensor_backend::PAGE + in_page) * head_dim;
+                        let end = (place + 1) * ferrotensor_backend::PAGE * head_dim;
+                        for &v in &vals[start..end] {
+                            assert!(
+                                v == 0.0,
+                                "draft tail slot still poisoned ({v}) after discard_draft"
+                            );
+                        }
+                    }
+                }
+            }
             let at = step.positions.iter().step_by(BLOCK).map(|p| *p as f32);
             let at: Vec<f32> = at.collect();
             Ok(vec![UnifiedTensor::new(&self.ctx, &at, &[at.len()])])
@@ -1121,6 +1333,7 @@ mod tests {
             context: 1000,
             chunk: 256,
             dtype: DType::FP32,
+            max_states: None,
         };
         Floor {
             model,
@@ -1150,6 +1363,7 @@ mod tests {
             ctx: ctx.clone(),
             states: false,
             head,
+            min_replies: 1,
             fault: None,
             steps: Cell::new(0),
             passes: Cell::new(0),
@@ -1255,6 +1469,7 @@ mod tests {
                 ctx: ctx.clone(),
                 states,
                 head: false,
+                min_replies: 1,
                 fault: None,
                 steps: Cell::new(0),
                 passes: Cell::new(0),
@@ -1342,6 +1557,7 @@ mod tests {
             ctx: ctx.clone(),
             states: true,
             head: false,
+            min_replies: 1,
             fault,
             steps: Cell::new(0),
             passes: Cell::new(0),
@@ -1464,5 +1680,315 @@ mod tests {
         assert!(Place::take(&taken, 3).is_some_and(|_| Place::take(&taken, 3).is_none()));
         drop(places);
         assert_eq!(taken.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn drafter_min_active_replies_skips_one_user_and_drafts_for_two() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let run_case = |prompts: &[usize], head: bool, min_replies: usize| {
+            let model = Known {
+                ctx: ctx.clone(),
+                states: false,
+                head,
+                min_replies,
+                fault: None,
+                steps: Cell::new(0),
+                passes: Cell::new(0),
+            };
+            let mut fl = floor(&model, &ctx, &engine);
+            fl.warm_up().expect("warm_up");
+            if head {
+                let mut step = Curve::default();
+                step.add(1, 0.01);
+                step.add(512, 0.02);
+                fl.drafting = Some(Drafting::new(step, Curve::default()));
+            }
+            model.steps.set(0);
+            model.passes.set(0);
+            let (queue, asks) = mpsc::sync_channel(8);
+            let receivers: Vec<_> = prompts
+                .iter()
+                .map(|&prompt| {
+                    let (events, rx) = mpsc::channel();
+                    let asked = Asked {
+                        place: None,
+                        since: Instant::now(),
+                        ids: (0..prompt).map(|i| (i * 7 % VOCAB) as u32).collect(),
+                        turn: None,
+                        max_new: 16,
+                        sampler: Sampler::new(0.0, 0, 1.0, None),
+                        events,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    };
+                    assert!(queue.try_send(asked).is_ok());
+                    rx
+                })
+                .collect();
+            drop(queue);
+            fl.run(&asks).expect("run");
+            let outputs: Vec<Vec<u32>> = receivers
+                .into_iter()
+                .map(|rx| {
+                    rx.into_iter()
+                        .filter_map(|ev| match ev {
+                            Event::Token(id) => Some(id),
+                            Event::Failed(e) => panic!("{e:?}"),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            (outputs, model.passes.get())
+        };
+
+        let (one_plain, _) = run_case(&[12], false, 2);
+        let (one_draft, passes_one) = run_case(&[12], true, 2);
+        assert_eq!(one_draft, one_plain);
+        assert_eq!(
+            passes_one, 0,
+            "draft head must stay off for one active reply"
+        );
+
+        let (two_plain, _) = run_case(&[12, 18], false, 2);
+        let (two_draft, passes_two) = run_case(&[12, 18], true, 2);
+        assert_eq!(two_draft, two_plain);
+        assert!(
+            passes_two > 0,
+            "draft head should activate when two replies decode together"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_overflowing_step_repeats_on_f32_and_returns_the_f32_answer() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let run_with = |engine: &ComputeEngine, states: bool, fault_step: Option<usize>| {
+            let model = Known {
+                ctx: ctx.clone(),
+                states,
+                head: false,
+                min_replies: 1,
+                fault: fault_step.map(|s| (s, Fault::CoopOverflow)),
+                steps: Cell::new(0),
+                passes: Cell::new(0),
+            };
+            let (queue, asks) = mpsc::sync_channel(4);
+            let receivers = send(&queue, &[300, 20]);
+            drop(queue);
+            ctx.flush();
+            let before = ctx.gpu_counters();
+            floor(&model, &ctx, engine)
+                .run(&asks)
+                .expect("serve recovers after coop overflow");
+            let readbacks = ctx.gpu_counters().since(&before).readbacks;
+            let outputs: Vec<Vec<u32>> = receivers
+                .into_iter()
+                .map(|rx| {
+                    rx.into_iter()
+                        .filter_map(|ev| match ev {
+                            Event::Token(id) => Some(id),
+                            Event::Failed(e) => panic!("unexpected error after overflow: {e:?}"),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            (
+                outputs,
+                model.steps.get(),
+                readbacks,
+                engine.coop_matmul_active() || engine.coop_quant_active(),
+            )
+        };
+
+        let check_engine = |make_engine: &dyn Fn() -> ComputeEngine, expect_quant: Option<bool>| {
+            for states in [false, true] {
+                let f32_engine = ComputeEngine::new(&ctx);
+                f32_engine.disable_coop();
+                let (clean, clean_steps, clean_readbacks, _) = run_with(&f32_engine, states, None);
+                for fault_step in [1usize, 2usize] {
+                    let engine = make_engine();
+                    engine.enable_inference_coop_quant();
+                    let quant_active = engine.coop_quant_active();
+                    let matmul_active = engine.coop_matmul_active();
+                    if let Some(want) = expect_quant {
+                        assert_eq!(quant_active, want);
+                    }
+                    let (recovered, steps, readbacks, still_coop) =
+                        run_with(&engine, states, Some(fault_step));
+                    assert_eq!(
+                        recovered, clean,
+                        "states={states} fault_step={fault_step} must match clean f32 tokens"
+                    );
+                    if quant_active {
+                        assert_eq!(
+                            steps,
+                            clean_steps + 1,
+                            "states={states} fault_step={fault_step} must repeat the overflowing step once when coop_quant is active"
+                        );
+                        assert!(
+                            !still_coop,
+                            "states={states} fault_step={fault_step} must disable coop after overflow"
+                        );
+                    } else {
+                        assert_eq!(
+                            steps, clean_steps,
+                            "states={states} fault_step={fault_step} must not repeat when coop_quant is inactive"
+                        );
+                        if !matmul_active {
+                            assert_eq!(
+                                readbacks, clean_readbacks,
+                                "states={states} fault_step={fault_step} must not read overflow counter when coop is inactive"
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        // Check the adapter's default engine policy by inspecting engine state alone.
+        check_engine(&|| ComputeEngine::new(&ctx), None);
+
+        // Also run through a 16x16 (hardware or emulated) engine so CI runners with
+        // f16 shaders exercise the full overflow-repeat and state-recovery path.
+        if ComputeEngine::new_coop_sixteen_or_emulated(&ctx).is_some() {
+            check_engine(
+                &|| {
+                    ComputeEngine::new_coop_sixteen_or_emulated(&ctx)
+                        .expect("16x16 or emulated coop engine")
+                },
+                Some(true),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_overflowing_draft_pass_discards_draft_pages_and_recovers() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        if ComputeEngine::new_coop_sixteen_or_emulated(&ctx).is_none() {
+            return;
+        }
+        let run_case = |fault_pass: Option<usize>| {
+            let engine = ComputeEngine::new_coop_sixteen_or_emulated(&ctx)
+                .expect("16x16 or emulated coop engine");
+            engine.enable_inference_coop_quant();
+            assert!(engine.coop_quant_active());
+            let model = Known {
+                ctx: ctx.clone(),
+                states: false,
+                head: true,
+                min_replies: 2,
+                fault: fault_pass.map(|p| (p, Fault::DraftCoopOverflow)),
+                steps: Cell::new(0),
+                passes: Cell::new(0),
+            };
+            let mut fl = floor(&model, &ctx, &engine);
+            fl.warm_up().expect("warm_up");
+            let mut step = Curve::default();
+            step.add(1, 0.01);
+            step.add(512, 0.02);
+            fl.drafting = Some(Drafting::new(step, Curve::default()));
+            model.steps.set(0);
+            model.passes.set(0);
+            let (queue, asks) = mpsc::sync_channel(8);
+            // Prompt lengths straddle a partial page (126 + BLOCK crosses PAGE=128)
+            // and a mid-page position (20), exercising both uncommitted-page release
+            // and tail-slot clearing on the partial page.
+            let receivers: Vec<_> = [126usize, 20usize]
+                .iter()
+                .map(|&prompt| {
+                    let (events, rx) = mpsc::channel();
+                    let asked = Asked {
+                        place: None,
+                        since: Instant::now(),
+                        ids: (0..prompt).map(|i| (i * 7 % VOCAB) as u32).collect(),
+                        turn: None,
+                        max_new: 10,
+                        sampler: Sampler::new(0.0, 0, 1.0, None),
+                        events,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    };
+                    assert!(queue.try_send(asked).is_ok());
+                    rx
+                })
+                .collect();
+            drop(queue);
+            fl.run(&asks).expect("draft overflow recovery");
+            let outputs: Vec<Vec<u32>> = receivers
+                .into_iter()
+                .map(|rx| {
+                    rx.into_iter()
+                        .filter_map(|ev| match ev {
+                            Event::Token(id) => Some(id),
+                            Event::Failed(e) => panic!("unexpected error: {e:?}"),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            (
+                outputs,
+                model.passes.get(),
+                engine.coop_matmul_active() || engine.coop_quant_active(),
+            )
+        };
+        let (clean, _, _) = run_case(None);
+        let (recovered, passes, still_coop) = run_case(Some(1));
+        assert_eq!(recovered, clean, "draft overflow must not alter replies");
+        assert!(passes >= 1, "draft pass must have executed");
+        assert!(!still_coop, "draft overflow must disable coop");
+
+        // Directly verify that an overflowing draft pass releases uncommitted draft
+        // pages extended past PAGE=128 and wipes the poisoned tail of the partial page.
+        let engine = ComputeEngine::new_coop_sixteen_or_emulated(&ctx)
+            .expect("16x16 or emulated coop engine");
+        engine.enable_inference_coop_quant();
+        assert!(engine.coop_quant_active());
+        let model = Known {
+            ctx: ctx.clone(),
+            states: false,
+            head: true,
+            min_replies: 1,
+            fault: Some((1, Fault::DraftCoopOverflow)),
+            steps: Cell::new(0),
+            passes: Cell::new(0),
+        };
+        let mut fl = floor(&model, &ctx, &engine);
+        let ids: Vec<u32> = (0..126).map(|i| (i * 7 % VOCAB) as u32).collect();
+        let mut seq = fl.cache.begin(&engine, &ids, 200).expect("begin").sequence;
+        let mut parts = [Part {
+            sequence: &mut seq,
+            ids: &ids,
+            logits: Wanted::Last,
+        }];
+        let _ = fl.cache.run(&model, &engine, &mut parts).expect("prefill");
+        fl.cache.advance(&mut seq, &ids);
+        let held_before = fl.cache.book().held();
+        assert_eq!(held_before[0], 1, "126 tokens fit in one 128-token page");
+        let proposed = fl
+            .propose_for(&model, &mut [(&mut seq, 5)])
+            .expect("propose_for catches draft overflow");
+        assert!(
+            proposed[0].is_empty(),
+            "overflowing proposals must be dropped"
+        );
+        assert!(
+            !engine.coop_matmul_active() && !engine.coop_quant_active(),
+            "overflowing draft pass must disable coop"
+        );
+        assert_eq!(
+            fl.cache.book().held(),
+            held_before,
+            "extra draft page allocated across PAGE=128 must be released"
+        );
+        // A clean draft pass after discard must see zero NaNs on the cleared tail slots.
+        let clean_prop = fl
+            .propose_for(&model, &mut [(&mut seq, 5)])
+            .expect("second draft pass succeeds after discard");
+        assert!(!clean_prop[0].is_empty());
+        fl.cache.finish(seq);
     }
 }

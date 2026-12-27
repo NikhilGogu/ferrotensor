@@ -30,15 +30,22 @@ pub struct TopRow {
     pub total: f32,
 }
 
+/// Compiled pipeline of `top_logits.wgsl`.
+pub(super) struct TopLogitsKernels {
+    top: Kernel,
+}
+
 /// The kernel's source.
 pub(super) fn source() -> String {
-    include_str!("../shaders/top_logits.wgsl").replace("%TL_ENTRIES%", &ENTRIES.to_string())
+    include_str!("../shaders/top_logits.wgsl")
+        .replace("\r\n", "\n")
+        .replace("%TL_ENTRIES%", &ENTRIES.to_string())
 }
 
 impl ComputeEngine {
-    /// The kernel, compiled on the first call, or `None` when this device cannot
-    /// build it.
-    fn top_logits_kernel(&self, ctx: &WgpuContext) -> Option<&Kernel> {
+    /// The kernels, compiled on the first call, or `None` when this device cannot
+    /// build them.
+    fn top_logits_kernels(&self, ctx: &WgpuContext) -> Option<&TopLogitsKernels> {
         self.top_logits
             .get_or_init(|| {
                 let mut src = source();
@@ -46,7 +53,11 @@ impl ComputeEngine {
                     src = immediate_params(&src);
                 }
                 ctx.catch_errors(|| ctx.shader_checks().module(&ctx.device, "top_logits", src))
-                    .and_then(|module| ctx.catch_errors(|| Kernel::new(ctx, &module, "top_logits")))
+                    .and_then(|module| {
+                        ctx.catch_errors(|| TopLogitsKernels {
+                            top: Kernel::new(ctx, &module, "top_logits"),
+                        })
+                    })
                     .map_err(|e| log::warn!("this device cannot pick the best logits: {e}"))
                     .ok()
             })
@@ -78,8 +89,8 @@ impl ComputeEngine {
                 logits.shape
             ));
         }
-        let kernel = self
-            .top_logits_kernel(ctx)
+        let kernels = self
+            .top_logits_kernels(ctx)
             .ok_or("this device cannot pick the best logits")?;
         let ask: Vec<u32> = asks
             .iter()
@@ -105,7 +116,7 @@ impl ComputeEngine {
         );
         self.run(
             ctx,
-            kernel,
+            &kernels.top,
             &[
                 (0, logits.buffer()),
                 (1, ask.buffer()),
@@ -139,6 +150,25 @@ impl TopRow {
                     entries,
                     total: row[1],
                 })
+            })
+            .collect()
+    }
+
+    /// Parses the greedy winner `(id, value, total)` of each row from `words` using
+    /// the `min(found, ENTRIES)` window written by [`ComputeEngine::top_logits`].
+    /// Returns `None` only when `found == 0`.
+    #[must_use]
+    pub fn parse_best(words: &[f32]) -> Vec<Option<(u32, f32, f32)>> {
+        let (rows, _) = words.as_chunks::<ROW>();
+        rows.iter()
+            .map(|row| {
+                let count = (row[0].to_bits() as usize).min(ENTRIES);
+                let (pairs, _) = row[2..2 + 2 * count].as_chunks::<2>();
+                let best = pairs
+                    .iter()
+                    .map(|[i, x]| (i.to_bits(), *x))
+                    .max_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))?;
+                Some((best.0, best.1, row[1]))
             })
             .collect()
     }

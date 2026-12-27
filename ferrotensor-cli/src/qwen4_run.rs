@@ -343,7 +343,7 @@ fn gpu_memory(
 }
 
 /// The memory of the selected adapter.
-fn selected_gpu_memory(flags: &Qwen4RunArgs) -> GpuMemory {
+pub(crate) fn selected_gpu_memory(flags: &Qwen4RunArgs) -> GpuMemory {
     let adapter = ferrotensor_backend::adapters::list_adapters()
         .into_iter()
         .find(|a| a.selected);
@@ -420,7 +420,7 @@ pub(crate) struct Sizing {
 /// Bytes `--hyper-q4` takes off the dense core of `pack`: the low-rank
 /// matrices of the hyper-connections go from 16 bits a value to 4.5 (a
 /// 4-bit code, and an f16 scale and minimum per 64 values).
-fn hyper_q4_saving(pack: &Q4Pack) -> u64 {
+pub(crate) fn hyper_q4_saving(pack: &Q4Pack) -> u64 {
     pack.tensor_names()
         .filter(|name| {
             name.ends_with("input_mix_weight_down.weight")
@@ -510,6 +510,61 @@ pub(crate) fn choose_slots(
     )
 }
 
+/// Returns `(dense_bytes, entry_bytes, embed_bytes)` for a Q4Pack checkpoint.
+pub(crate) fn pack_weight_sizes(
+    path: &Path,
+    config: &Qwen4Config,
+    hyper_q4: bool,
+    sidecar: Option<&Path>,
+) -> Result<(u64, u64, u64)> {
+    let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
+    let entry = match pack.geometry().encoding {
+        Encoding::Q4 { .. } => pack.geometry().entry_bytes as u64,
+        _ => (3 * config.moe_inter * config.hidden * 2) as u64,
+    };
+    let saved = if hyper_q4 { hyper_q4_saving(&pack) } else { 0 };
+    let added = match sidecar {
+        Some(file) => {
+            sidecar_extra_bytes(&Q8Sidecar::open(file).map_err(|e| unmet(e.to_string()))?)
+        }
+        None => 0,
+    };
+    let embed = pack
+        .tensor("model.embed_tokens.weight")
+        .map_or(0, |t| t.bytes);
+    Ok((
+        pack.resident_bytes()
+            .saturating_add(added)
+            .saturating_sub(saved),
+        entry,
+        embed,
+    ))
+}
+
+/// Opens a Qwen4 weight source (directory or pack), wrapping an optional Q8 sidecar.
+pub(crate) fn open_source(
+    input: &Qwen4Input,
+    sidecar: Option<&Path>,
+) -> Result<Arc<dyn Qwen4Source>> {
+    let source: Arc<dyn Qwen4Source> = match input {
+        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
+        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
+    };
+    match sidecar {
+        Some(path) => {
+            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
+            eprintln!(
+                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
+                path.display(),
+                with.tensors(),
+                with.bytes() >> 20
+            );
+            Ok(Arc::new(with))
+        }
+        None => Ok(source),
+    }
+}
+
 /// [`choose_slots`] for a machine that was read already: its state, and
 /// what its GPU may hold. `None` when the machine could not be read.
 fn size_pool(
@@ -547,22 +602,8 @@ fn size_pool(
     // directory's experts are f16 in the slots.
     let (dense_bytes, entry_bytes) = match input {
         Qwen4Input::Pack(path) => {
-            let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
-            let entry = match pack.geometry().encoding {
-                Encoding::Q4 { .. } => pack.geometry().entry_bytes,
-                _ => 3 * config.moe_inter * config.hidden * 2,
-            };
-            let saved = if hyper_q4 { hyper_q4_saving(&pack) } else { 0 };
-            let added = match sidecar {
-                Some(path) => {
-                    sidecar_extra_bytes(&Q8Sidecar::open(path).map_err(|e| unmet(e.to_string()))?)
-                }
-                None => 0,
-            };
-            (
-                (pack.resident_bytes() + added).saturating_sub(saved),
-                entry as u64,
-            )
+            let (dense, entry, _) = pack_weight_sizes(path, config, hyper_q4, sidecar)?;
+            (dense, entry)
         }
         Qwen4Input::Dir(_) => (0, (3 * config.moe_inter * config.hidden * 2) as u64),
     };
@@ -714,6 +755,16 @@ impl Watcher {
         self.after_tokens(ctx, model, 1, mid_text)
     }
 
+    /// Tokens since the last look, for rollback snapshots.
+    pub(crate) fn tokens_since_look(&self) -> usize {
+        self.tokens
+    }
+
+    /// Restores the token count since the last look after a chunked rollback.
+    pub(crate) fn restore_tokens_since_look(&mut self, saved: usize) {
+        self.tokens = saved;
+    }
+
     /// As [`after_token`](Self::after_token) for the `count` tokens of a
     /// prompt chunk that has ended.
     pub(crate) fn after_tokens(
@@ -748,6 +799,26 @@ fn chunked_prompt(
     tokens: &[u32],
     (chunk, draft_head): (usize, bool),
 ) -> Result<Vec<f32>> {
+    if !draft_head {
+        let saved_tokens = watcher.tokens_since_look();
+        let logits = model.prefill_chunked_with(ctx, engine, tokens, chunk, |m, ev| match ev {
+            ferrotensor_graph::qwen4::ChunkEvent::Ran(n) => {
+                watcher
+                    .after_tokens(ctx, m, n, false)
+                    .map_err(|e| ferrotensor_graph::qwen4::Qwen4Error(e.to_string()))?;
+                Ok(ferrotensor_graph::qwen4::ChunkStep::Continue)
+            }
+            ferrotensor_graph::qwen4::ChunkEvent::Rollback => {
+                watcher.restore_tokens_since_look(saved_tokens);
+                Ok(ferrotensor_graph::qwen4::ChunkStep::Continue)
+            }
+        })?;
+        let grown = model.take_coop_overflows();
+        if grown > 0 {
+            crate::coop_overflowed(engine, grown);
+        }
+        return Ok(logits);
+    }
     let mut logits = Vec::new();
     let mut rest = tokens;
     while !rest.is_empty() {
@@ -757,12 +828,14 @@ fn chunked_prompt(
         } else {
             model.advance_chunked(ctx, engine, part, chunk)?;
         }
-        if draft_head {
-            // The token after each of the part; the last of the prompt has
-            // none yet.
-            let known = rest.len().min(part.len() + 1);
-            model.mtp_fill(ctx, engine, &rest[1..known])?;
+        let grown = model.take_coop_overflows();
+        if grown > 0 {
+            crate::coop_overflowed(engine, grown);
         }
+        // The token after each of the part; the last of the prompt has
+        // none yet.
+        let known = rest.len().min(part.len() + 1);
+        model.mtp_fill(ctx, engine, &rest[1..known])?;
         watcher.after_tokens(ctx, model, part.len(), false)?;
         rest = after;
     }
@@ -1163,7 +1236,7 @@ pub(crate) fn sidecar_path(input: &Qwen4Input, flags: &Qwen4RunArgs) -> Option<P
 /// Bytes the dense core grows by with `sidecar`: its matrices at 8.5 bits a
 /// weight in place of 4.5. A shared expert is held as f16, because the
 /// expert kernel reads 4-bit and f16 slots only.
-fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
+pub(crate) fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
     sidecar
         .tensor_names()
         .filter_map(|name| {
@@ -1261,23 +1334,7 @@ pub(crate) async fn build_run(
             ", dense attention: no indexer".to_string()
         }
     );
-    let source: Arc<dyn Qwen4Source> = match input {
-        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
-        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
-    };
-    let source: Arc<dyn Qwen4Source> = match &sidecar {
-        Some(path) => {
-            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
-            eprintln!(
-                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
-                path.display(),
-                with.tensors(),
-                with.bytes() >> 20
-            );
-            Arc::new(with)
-        }
-        None => source,
-    };
+    let source = open_source(input, sidecar.as_deref())?;
     let options = Qwen4Options {
         f16_weights,
         positions,
@@ -1445,6 +1502,11 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     } else {
         args.qwen4.prefill_chunk()
     };
+    if fast || mtp {
+        engine.disable_coop_quant();
+    } else if prefill_chunk > 1 {
+        engine.enable_inference_coop_quant();
+    }
     let mut logits = Vec::new();
     if fast || prefill_chunk > 1 {
         logits = chunked_prompt(
@@ -1703,7 +1765,10 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
     )
     .await?;
     if fast {
+        engine.disable_coop_quant();
         qwen4_fast::load_draft_head(&ctx, &mut model, &tokenizer, config.vocab)?;
+    } else if args.qwen4.prefill_chunk() > 1 {
+        engine.enable_inference_coop_quant();
     }
     if std::io::stdin().is_terminal() {
         eprintln!("/reset clears the conversation, /exit ends it");

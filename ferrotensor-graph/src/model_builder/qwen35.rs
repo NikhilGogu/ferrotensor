@@ -26,7 +26,7 @@ type Values<'a> = &'a dyn Fn(Range<usize>) -> Vec<f32>;
 /// The order of the values of a head of `head_dim` whose first `rotary` ones RoPE turns,
 /// value `i` with value `rotary / 2 + i`: those pairs first and then the others, with the
 /// two of a pair half a head apart.
-fn paired(head_dim: usize, rotary: usize) -> Vec<usize> {
+pub(crate) fn paired(head_dim: usize, rotary: usize) -> Vec<usize> {
     let (turned, still) = (rotary / 2, (head_dim - rotary) / 2);
     let half = |first: usize, rest: usize| (first..first + turned).chain(rest..rest + still);
     half(0, rotary)
@@ -57,13 +57,13 @@ impl Lfm2ModelBuilder<'_> {
     /// layers, and when the builder is to train the model.
     pub fn build_qwen35(self, text: &Qwen35TextConfig) -> Result<Qwen35Model> {
         if self.trainable_base || self.lora_config.is_some() {
-            return Err(BuildError(
+            return Err(BuildError::Other(
                 "Qwen3.5 and Qwen3 with experts run for inference only".to_string(),
             ));
         }
         let c = &self.config;
         if c.hidden_act.as_deref().is_some_and(|act| act != "silu") {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "hidden_act {:?} is not supported",
                 c.hidden_act
             )));
@@ -75,7 +75,9 @@ impl Lfm2ModelBuilder<'_> {
                 Ok(false) => None,
                 Err(e) => Some(Err(e)),
             })
-            .ok_or_else(|| BuildError("the checkpoint has no token embeddings".to_string()))??;
+            .ok_or_else(|| {
+                BuildError::Other("the checkpoint has no token embeddings".to_string())
+            })??;
         let delta = text.delta.map(|d| {
             let dims = DeltaDims {
                 key_heads: d.key_heads,
@@ -87,7 +89,7 @@ impl Lfm2ModelBuilder<'_> {
         });
         if let Some((dims, taps)) = delta {
             let ready = self.engine.delta_rows_ready(&self.ctx, dims, taps);
-            ready.map_err(BuildError)?;
+            ready.map_err(BuildError::Other)?;
         }
         let gated = text.gated;
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
@@ -137,7 +139,7 @@ impl Lfm2ModelBuilder<'_> {
     fn shaped(&self, name: &str, want: &[usize]) -> Result<Vec<f32>> {
         let (data, shape) = self.read(name)?;
         if shape != want {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{name} has shape {shape:?}, expected {want:?}"
             )));
         }
@@ -197,7 +199,7 @@ impl Lfm2ModelBuilder<'_> {
             })
             .collect();
         let freqs = RopeFreqs::new(&self.ctx, &freqs, head_dim)
-            .map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+            .map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
         Ok(Attention {
             q_proj: part(&q_name, &both, q_rows, "q_proj")?,
             k_proj: part(&k_name, &keys, k_rows, "k_proj")?,
@@ -225,7 +227,7 @@ impl Lfm2ModelBuilder<'_> {
     fn experts(&self, prefix: &str, e: &ExpertsConfig) -> Result<Experts> {
         let hidden = self.config.hidden_size;
         if self.q8 {
-            return Err(BuildError(
+            return Err(BuildError::Other(
                 "experts are stored as f16 or in 4 bits, not in 8".to_string(),
             ));
         }
@@ -242,9 +244,9 @@ impl Lfm2ModelBuilder<'_> {
         };
         let all = e.count + usize::from(e.shared);
         let slots = ExpertSlots::with_encoding(&self.ctx, all, hidden, e.inter, encoding);
-        let slots = slots.map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+        let slots = slots.map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
         let ready = self.engine.moe_routed_rows_ready(&self.ctx, &slots, picks);
-        ready.map_err(|e| BuildError(format!("{prefix}: {e}")))?;
+        ready.map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
         let (gate_up, down) = (name("experts.gate_up_proj"), name("experts.down_proj"));
         if self.has(&gate_up)? {
             let of = |i: usize, n: usize| i * n * hidden * e.inter..(i + 1) * n * hidden * e.inter;
@@ -292,7 +294,7 @@ impl Lfm2ModelBuilder<'_> {
         want: &[usize],
         with: &mut dyn FnMut(Values<'_>) -> Result<()>,
     ) -> Result<()> {
-        let failed = |e: String| BuildError(format!("{name}: {e}"));
+        let failed = |e: String| BuildError::Other(format!("{name}: {e}"));
         let stored = self.weights.get_tensor_metadata(name);
         let stored = stored.map_err(|e| failed(e.to_string()))?;
         if stored.shape != want {
@@ -328,7 +330,7 @@ impl Lfm2ModelBuilder<'_> {
         gate_up: &[f32],
         down: &[f32],
     ) -> Result<()> {
-        let failed = |e: String| BuildError(format!("expert {slot}: {e}"));
+        let failed = |e: String| BuildError::Other(format!("expert {slot}: {e}"));
         let Some(group) = q4 else {
             let written = slots.write_expert_f32(&self.ctx, slot, gate_up, down);
             return written.map_err(failed);
@@ -390,7 +392,7 @@ impl Lfm2ModelBuilder<'_> {
 
     /// The table `name` as the checkpoint stores it, on the host.
     fn host_table(&self, name: &str) -> Result<HostTable> {
-        let failed = |e: String| BuildError(format!("{name}: {e}"));
+        let failed = |e: String| BuildError::Other(format!("{name}: {e}"));
         let stored = self.weights.get_tensor_metadata(name);
         let stored = stored.map_err(|e| failed(e.to_string()))?;
         let want = [self.config.vocab_size, self.config.hidden_size];
