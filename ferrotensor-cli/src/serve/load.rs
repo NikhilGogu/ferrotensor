@@ -101,7 +101,10 @@ pub(super) async fn load(args: &ServeArgs) -> Result<Served> {
     };
     let token = |token: &str| tokenizer.vocab.get(token).copied();
     let (template, source) = match template {
-        Some(t) => (Some(t), dir.as_deref().map(template_source).unwrap_or_default()),
+        Some(t) => (
+            Some(t),
+            dir.as_deref().map(template_source).unwrap_or_default(),
+        ),
         None => match tokenizer.released_chat_template() {
             Some((t, src)) => (Some(t.clone()), src.to_owned()),
             None => (None, String::new()),

@@ -225,7 +225,11 @@ impl ChatFormat {
             if body.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
                 return Err(ApiError::invalid("tools is not supported by this model"));
             }
-            if let Some(choice) = body.tool_choice.as_ref().filter(|v| !matches!(v, Value::None)) {
+            if let Some(choice) = body
+                .tool_choice
+                .as_ref()
+                .filter(|v| !matches!(v, Value::None))
+            {
                 if choice.as_str() != Some("none") {
                     return Err(ApiError::invalid(
                         "tool_choice is not supported by this model",
