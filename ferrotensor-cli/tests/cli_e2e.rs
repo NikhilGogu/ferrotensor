@@ -4052,6 +4052,153 @@ fn keep_best_and_patience_flag_errors_exit_with_2() {
     );
 }
 
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_uses_adapter_packed_inside_ferropack() {
+    let model = model_dir("serve-pack-lora");
+    let config_path = model.path().join("config.json");
+    let mut config = read_json(&config_path);
+    config["max_position_embeddings"] = 64.into();
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+
+    // Byte-level BPE tokenizer (64 tokens) covering ASCII letters, space, newline, and ChatML markers.
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("<|im_start|>".to_string(), 0.into());
+    vocab.insert("<|im_end|>".to_string(), 1.into());
+    vocab.insert("Ċ".to_string(), 2.into());
+    vocab.insert("Ġ".to_string(), 3.into());
+    for (i, ch) in ('a'..='z').enumerate() {
+        vocab.insert(ch.to_string(), ((i + 4) as u64).into());
+    }
+    for (i, ch) in ('A'..='Z').enumerate() {
+        vocab.insert(ch.to_string(), ((i + 30) as u64).into());
+    }
+    for i in 56..common::VOCAB {
+        vocab.insert(
+            format!("{}", (b'0' + (i - 56) as u8) as char),
+            (i as u64).into(),
+        );
+    }
+    let byte_level = serde_json::json!({
+        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true
+    });
+    let tokenizer = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            {"id": 0, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "normalizer": null,
+        "pre_tokenizer": byte_level,
+        "post_processor": null,
+        "decoder": byte_level,
+        "model": {
+            "type": "BPE", "dropout": null, "unk_token": "0",
+            "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+            "vocab": vocab, "merges": []
+        }
+    });
+    std::fs::write(model.path().join("tokenizer.json"), tokenizer.to_string())
+        .expect("write tokenizer");
+
+    // Train 1 step to get exact adapter tensor names/metadata, then amplify lora_B so
+    // the adapter deterministically changes greedy output from the base model.
+    let train_out = common::TempDir::new("serve-pack-lora-train");
+    let data = train_out.path().join("tokens.bin");
+    common::write_token_bin(&data, 256);
+    assert_success(&train(
+        model.path(),
+        &data,
+        train_out.path(),
+        1,
+        &["--lora-alpha", "64"],
+    ));
+    let adapter_path = train_out.path().join("lora_adapters.safetensors");
+    let raw = std::fs::read(&adapter_path).expect("read adapter");
+    let parsed = safetensors::SafeTensors::deserialize(&raw).expect("parse adapter");
+    let (_, header) = safetensors::SafeTensors::read_metadata(&raw).expect("read metadata");
+    let meta = header.metadata().clone();
+    let mut updated: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (name, view) in parsed.tensors() {
+        let shape = view.shape().to_vec();
+        let n: usize = shape.iter().product();
+        let bytes: Vec<u8> = if name.contains("lora_B") || name.contains("lora_b") {
+            (0..n)
+                .map(|i| if i % 3 == 0 { -1.25f32 } else { 0.75f32 })
+                .flat_map(f32::to_le_bytes)
+                .collect()
+        } else {
+            (0..n)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.5f32)
+                .flat_map(f32::to_le_bytes)
+                .collect()
+        };
+        updated.push((name, shape, bytes));
+    }
+    let views: Vec<(&str, safetensors::tensor::TensorView<'_>)> = updated
+        .iter()
+        .map(|(n, sh, b)| {
+            (
+                n.as_str(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, sh.clone(), b)
+                    .expect("view"),
+            )
+        })
+        .collect();
+    let serialized = safetensors::serialize(views, &meta).expect("serialize adapter");
+    std::fs::write(&adapter_path, serialized).expect("write amplified adapter");
+
+    let pack_path = train_out.path().join("packed.ft.gguf");
+    assert_success(&ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--lora",
+        s(&adapter_path),
+        "--out",
+        s(&pack_path),
+    ]));
+
+    let flags = ["--json", "--temperature", "0", "--f32-kv-cache"];
+    let base_chat = chat(model.path(), &flags, "w5w6\n");
+    assert_success(&base_chat);
+    let base_reply = json_body(text(&base_chat.stdout).lines().next().expect("line"))["reply"]
+        .as_str()
+        .expect("base reply")
+        .to_owned();
+
+    let packed_chat = chat(&pack_path, &flags, "w5w6\n");
+    assert_success(&packed_chat);
+    let chat_reply = json_body(text(&packed_chat.stdout).lines().next().expect("line"))["reply"]
+        .as_str()
+        .expect("packed chat reply")
+        .to_owned();
+    assert_ne!(
+        chat_reply, base_reply,
+        "packed adapter must change greedy output vs base model"
+    );
+
+    let server = Server::start(&pack_path, &[]);
+    let msgs = [("user", "w5w6")];
+    let (status, body) = http_post(
+        &server.addr,
+        "/v1/chat/completions",
+        &chat_body(&msgs, serde_json::json!({})),
+    );
+    assert_eq!(status, 200, "serve packed: {body}");
+    let serve_reply = json_body(&body)["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("serve reply")
+        .to_owned();
+    assert_eq!(
+        serve_reply, chat_reply,
+        "serve must apply the adapter inside the FerroPack file (got base={base_reply:?}, chat={chat_reply:?}, serve={serve_reply:?})"
+    );
+}
+
 /// Writes a 1-layer Llama checkpoint using Ferrotensor's real byte-level
 /// tokenizer (`byte_level_tokenizer_json`) plus ChatML `<|im_start|>` (259)
 /// and `<|im_end|>` (260). Orthogonal unit embeddings and `lm_head` rows with
@@ -4463,269 +4610,6 @@ fn split_utf8_characters_stream_whole_across_generate_chat_and_serve() {
             assert_eq!(resp["choices"][0]["finish_reason"], "length");
         }
     }
-}
-
-#[test]
-#[ignore = "needs a GPU"]
-fn serve_uses_adapter_packed_inside_ferropack() {
-    let model = model_dir("serve-pack-lora");
-    let config_path = model.path().join("config.json");
-    let mut config = read_json(&config_path);
-    config["max_position_embeddings"] = 64.into();
-    std::fs::write(&config_path, config.to_string()).expect("write config");
-
-    // Byte-level BPE tokenizer (64 tokens) covering ASCII letters, space, newline, and ChatML markers.
-    let mut vocab = serde_json::Map::new();
-    vocab.insert("<|im_start|>".to_string(), 0.into());
-    vocab.insert("<|im_end|>".to_string(), 1.into());
-    vocab.insert("Ċ".to_string(), 2.into());
-    vocab.insert("Ġ".to_string(), 3.into());
-    for (i, ch) in ('a'..='z').enumerate() {
-        vocab.insert(ch.to_string(), ((i + 4) as u64).into());
-    }
-    for (i, ch) in ('A'..='Z').enumerate() {
-        vocab.insert(ch.to_string(), ((i + 30) as u64).into());
-    }
-    for i in 56..common::VOCAB {
-        vocab.insert(
-            format!("{}", (b'0' + (i - 56) as u8) as char),
-            (i as u64).into(),
-        );
-    }
-    let byte_level = serde_json::json!({
-        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true
-    });
-    let tokenizer = serde_json::json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": [
-            {"id": 0, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-            {"id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-        ],
-        "normalizer": null,
-        "pre_tokenizer": byte_level,
-        "post_processor": null,
-        "decoder": byte_level,
-        "model": {
-            "type": "BPE", "dropout": null, "unk_token": "0",
-            "continuing_subword_prefix": null, "end_of_word_suffix": null,
-            "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
-            "vocab": vocab, "merges": []
-        }
-    });
-    std::fs::write(model.path().join("tokenizer.json"), tokenizer.to_string())
-        .expect("write tokenizer");
-
-    // Train 1 step to get exact adapter tensor names/metadata, then amplify lora_B so
-    // the adapter deterministically changes greedy output from the base model.
-    let train_out = common::TempDir::new("serve-pack-lora-train");
-    let data = train_out.path().join("tokens.bin");
-    common::write_token_bin(&data, 256);
-    assert_success(&train(
-        model.path(),
-        &data,
-        train_out.path(),
-        1,
-        &["--lora-alpha", "64"],
-    ));
-    let adapter_path = train_out.path().join("lora_adapters.safetensors");
-    let raw = std::fs::read(&adapter_path).expect("read adapter");
-    let parsed = safetensors::SafeTensors::deserialize(&raw).expect("parse adapter");
-    let (_, header) = safetensors::SafeTensors::read_metadata(&raw).expect("read metadata");
-    let meta = header.metadata().clone();
-    let mut updated: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
-    for (name, view) in parsed.tensors() {
-        let shape = view.shape().to_vec();
-        let n: usize = shape.iter().product();
-        let bytes: Vec<u8> = if name.contains("lora_B") || name.contains("lora_b") {
-            (0..n)
-                .map(|i| if i % 3 == 0 { -1.25f32 } else { 0.75f32 })
-                .flat_map(f32::to_le_bytes)
-                .collect()
-        } else {
-            (0..n)
-                .map(|i| ((i % 7) as f32 - 3.0) * 0.5f32)
-                .flat_map(f32::to_le_bytes)
-                .collect()
-        };
-        updated.push((name, shape, bytes));
-    }
-    let views: Vec<(&str, safetensors::tensor::TensorView<'_>)> = updated
-        .iter()
-        .map(|(n, sh, b)| {
-            (
-                n.as_str(),
-                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, sh.clone(), b)
-                    .expect("view"),
-            )
-        })
-        .collect();
-    let serialized = safetensors::serialize(views, &meta).expect("serialize adapter");
-    std::fs::write(&adapter_path, serialized).expect("write amplified adapter");
-
-    let pack_path = train_out.path().join("packed.ft.gguf");
-    assert_success(&ferrotensor(&[
-        "pack",
-        "--model",
-        s(model.path()),
-        "--lora",
-        s(&adapter_path),
-        "--out",
-        s(&pack_path),
-    ]));
-
-    let flags = ["--json", "--temperature", "0", "--f32-kv-cache"];
-    let base_chat = chat(model.path(), &flags, "w5w6\n");
-    assert_success(&base_chat);
-    let base_reply = json_body(text(&base_chat.stdout).lines().next().expect("line"))["reply"]
-        .as_str()
-        .expect("base reply")
-        .to_owned();
-
-    let packed_chat = chat(&pack_path, &flags, "w5w6\n");
-    assert_success(&packed_chat);
-    let chat_reply = json_body(text(&packed_chat.stdout).lines().next().expect("line"))["reply"]
-        .as_str()
-        .expect("packed chat reply")
-        .to_owned();
-    assert_ne!(
-        chat_reply, base_reply,
-        "packed adapter must change greedy output vs base model"
-    );
-
-    let server = Server::start(&pack_path, &[]);
-    let msgs = [("user", "w5w6")];
-    let (status, body) = http_post(
-        &server.addr,
-        "/v1/chat/completions",
-        &chat_body(&msgs, serde_json::json!({})),
-    );
-    assert_eq!(status, 200, "serve packed: {body}");
-    let serve_reply = json_body(&body)["choices"][0]["message"]["content"]
-        .as_str()
-        .expect("serve reply")
-        .to_owned();
-    assert_eq!(
-        serve_reply, chat_reply,
-        "serve must apply the adapter inside the FerroPack file (got base={base_reply:?}, chat={chat_reply:?}, serve={serve_reply:?})"
-    );
-}
-
-#[test]
-#[ignore = "needs a GPU"]
-fn train_with_save_lora_creates_missing_parent_directory() {
-    let model = model_dir("save-lora-mkdir");
-    let out = common::TempDir::new("save-lora-mkdir-out");
-    let data = out.path().join("tokens.bin");
-    common::write_token_bin(&data, 256);
-
-    let nested_out = out.path().join("nested/out_dir");
-    let save_path = out.path().join("nested/missing/dir/adapter.safetensors");
-    assert!(!nested_out.exists());
-    assert!(!save_path.parent().expect("parent").exists());
-    let run = train(
-        model.path(),
-        &data,
-        &nested_out,
-        1,
-        &["--save-lora", s(&save_path)],
-    );
-    assert_success(&run);
-    assert!(
-        std::fs::metadata(&save_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false),
-        "adapter must be written to newly created directory"
-    );
-    assert!(nested_out.join("metrics.jsonl").is_file());
-
-    // A non-directory parent path must fail early before training starts.
-    let out2 = common::TempDir::new("save-lora-bad-parent");
-    let blocker = out2.path().join("not_a_dir");
-    std::fs::write(&blocker, b"file").expect("write blocker");
-    let bad_save = blocker.join("adapter.safetensors");
-    let bad = train(
-        model.path(),
-        &data,
-        out2.path(),
-        1,
-        &["--save-lora", s(&bad_save)],
-    );
-    assert_eq!(
-        bad.status.code(),
-        Some(2),
-        "stdout: {}\nstderr: {}",
-        text(&bad.stdout),
-        text(&bad.stderr)
-    );
-    assert!(
-        text(&bad.stderr).contains(&blocker.display().to_string()),
-        "stderr should name the blocker path: {}",
-        text(&bad.stderr)
-    );
-    assert!(
-        !out2.path().join("metrics.jsonl").exists(),
-        "must fail before creating metrics.jsonl or training"
-    );
-
-    // An existing directory, trailing slash, or dot target passed to --save-lora
-    // must fail early before training starts or creating directories.
-    let out3 = common::TempDir::new("save-lora-is-dir");
-    let existing_dir = out3.path().join("dir_target");
-    std::fs::create_dir_all(&existing_dir).expect("create dir target");
-    let trailing_slash = format!("{}/", out3.path().join("slash_new/a.safetensors").display());
-    let dot_target = format!("{}/.", out3.path().join("dot_new").display());
-    for target in [
-        existing_dir.display().to_string(),
-        trailing_slash,
-        dot_target,
-    ] {
-        let bad_dir = train(
-            model.path(),
-            &data,
-            out3.path(),
-            1,
-            &["--save-lora", &target],
-        );
-        assert_eq!(
-            bad_dir.status.code(),
-            Some(2),
-            "target={target}\nstdout: {}\nstderr: {}",
-            text(&bad_dir.stdout),
-            text(&bad_dir.stderr)
-        );
-    }
-    assert!(!out3.path().join("slash_new").exists());
-    assert!(!out3.path().join("dot_new").exists());
-    assert!(
-        !out3.path().join("metrics.jsonl").exists(),
-        "must fail before creating metrics.jsonl or training"
-    );
-
-    // A failing --out must not leave a freshly created --save-lora directory behind.
-    let out4 = common::TempDir::new("save-lora-bad-out");
-    let bad_out = out4.path().join("out_is_file");
-    std::fs::write(&bad_out, b"file").expect("write out blocker");
-    let uncreated_lora = out4.path().join("should_not_exist/adapter.safetensors");
-    let bad_both = train(
-        model.path(),
-        &data,
-        &bad_out,
-        1,
-        &["--save-lora", s(&uncreated_lora)],
-    );
-    assert_eq!(
-        bad_both.status.code(),
-        Some(2),
-        "stdout: {}\nstderr: {}",
-        text(&bad_both.stdout),
-        text(&bad_both.stderr)
-    );
-    assert!(
-        !out4.path().join("should_not_exist").exists(),
-        "failing --out must not leave --save-lora parent directory behind"
-    );
 }
 
 #[test]
@@ -5260,4 +5144,120 @@ fn pre_quantized_checkpoint_is_refused_early_with_f16_bf16_message() {
     assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.contains("already quantized"), "stderr: {stderr}");
     assert!(stderr.contains("F16 or BF16"), "stderr: {stderr}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn train_with_save_lora_creates_missing_parent_directory() {
+    let model = model_dir("save-lora-mkdir");
+    let out = common::TempDir::new("save-lora-mkdir-out");
+    let data = out.path().join("tokens.bin");
+    common::write_token_bin(&data, 256);
+
+    let nested_out = out.path().join("nested/out_dir");
+    let save_path = out.path().join("nested/missing/dir/adapter.safetensors");
+    assert!(!nested_out.exists());
+    assert!(!save_path.parent().expect("parent").exists());
+    let run = train(
+        model.path(),
+        &data,
+        &nested_out,
+        1,
+        &["--save-lora", s(&save_path)],
+    );
+    assert_success(&run);
+    assert!(
+        std::fs::metadata(&save_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false),
+        "adapter must be written to newly created directory"
+    );
+    assert!(nested_out.join("metrics.jsonl").is_file());
+
+    // A non-directory parent path must fail early before training starts.
+    let out2 = common::TempDir::new("save-lora-bad-parent");
+    let blocker = out2.path().join("not_a_dir");
+    std::fs::write(&blocker, b"file").expect("write blocker");
+    let bad_save = blocker.join("adapter.safetensors");
+    let bad = train(
+        model.path(),
+        &data,
+        out2.path(),
+        1,
+        &["--save-lora", s(&bad_save)],
+    );
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        text(&bad.stdout),
+        text(&bad.stderr)
+    );
+    assert!(
+        text(&bad.stderr).contains(&blocker.display().to_string()),
+        "stderr should name the blocker path: {}",
+        text(&bad.stderr)
+    );
+    assert!(
+        !out2.path().join("metrics.jsonl").exists(),
+        "must fail before creating metrics.jsonl or training"
+    );
+
+    // An existing directory, trailing slash, or dot target passed to --save-lora
+    // must fail early before training starts or creating directories.
+    let out3 = common::TempDir::new("save-lora-is-dir");
+    let existing_dir = out3.path().join("dir_target");
+    std::fs::create_dir_all(&existing_dir).expect("create dir target");
+    let trailing_slash = format!("{}/", out3.path().join("slash_new/a.safetensors").display());
+    let dot_target = format!("{}/.", out3.path().join("dot_new").display());
+    for target in [
+        existing_dir.display().to_string(),
+        trailing_slash,
+        dot_target,
+    ] {
+        let bad_dir = train(
+            model.path(),
+            &data,
+            out3.path(),
+            1,
+            &["--save-lora", &target],
+        );
+        assert_eq!(
+            bad_dir.status.code(),
+            Some(2),
+            "target={target}\nstdout: {}\nstderr: {}",
+            text(&bad_dir.stdout),
+            text(&bad_dir.stderr)
+        );
+    }
+    assert!(!out3.path().join("slash_new").exists());
+    assert!(!out3.path().join("dot_new").exists());
+    assert!(
+        !out3.path().join("metrics.jsonl").exists(),
+        "must fail before creating metrics.jsonl or training"
+    );
+
+    // A failing --out must not leave a freshly created --save-lora directory behind.
+    let out4 = common::TempDir::new("save-lora-bad-out");
+    let bad_out = out4.path().join("out_is_file");
+    std::fs::write(&bad_out, b"file").expect("write out blocker");
+    let uncreated_lora = out4.path().join("should_not_exist/adapter.safetensors");
+    let bad_both = train(
+        model.path(),
+        &data,
+        &bad_out,
+        1,
+        &["--save-lora", s(&uncreated_lora)],
+    );
+    assert_eq!(
+        bad_both.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        text(&bad_both.stdout),
+        text(&bad_both.stderr)
+    );
+    assert!(
+        !out4.path().join("should_not_exist").exists(),
+        "failing --out must not leave --save-lora parent directory behind"
+    );
 }

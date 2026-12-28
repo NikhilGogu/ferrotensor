@@ -242,6 +242,9 @@ pub(crate) fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
 /// Writes generated text as it arrives: to stdout, or to stderr when stdout
 /// carries `--json` output.
 fn stream_text(text: &str, json: bool) -> std::io::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
     if json {
         let mut err = std::io::stderr().lock();
         let _ = write_stream_text(&mut err, text);
