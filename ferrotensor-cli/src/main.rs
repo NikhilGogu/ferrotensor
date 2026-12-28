@@ -7565,6 +7565,38 @@ mod tests {
     }
 
     #[test]
+    fn generate_names_chatml_fallback_when_tokenizer_has_no_template() -> Result<()> {
+        let tok_json = r#"{"model":{"vocab":{"<unk>":0,"<s>":1,"</s>":2,"hi":3}}}"#;
+        let tok = Tokenizer::from_json_text(Path::new("tokenizer.json"), tok_json, None)?;
+        let config: Lfm2Config = serde_json::from_str(
+            r#"{"hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"vocab_size":4}"#,
+        )?;
+
+        let (_, note) = build_generate_prompt(&tok, &config, false, None, "hi")?;
+        let Some(note) = note else {
+            return Err("must warn when falling back to ChatML".into());
+        };
+        assert!(note.contains("ChatML"), "{note}");
+
+        let (_, raw_note) = build_generate_prompt(&tok, &config, true, None, "hi")?;
+        assert!(raw_note.is_none());
+
+        let with_tpl = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            tok_json,
+            Some(
+                r#"{"chat_template":"{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant: "}"#,
+            ),
+        )?;
+        let (_, tpl_note) = build_generate_prompt(&with_tpl, &config, false, None, "hi")?;
+        assert!(
+            tpl_note.is_none(),
+            "no fallback note when model has a Jinja template"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn write_stream_and_json_propagate_storage_full_as_runtime_error() {
         struct FailWriter {
             fail_on_flush: bool,
@@ -7693,37 +7725,5 @@ mod tests {
         };
         untracked.apply_lite();
         assert_eq!((untracked.lora_rank, untracked.lora_alpha), (4, 32.0));
-    }
-
-    #[test]
-    fn generate_names_chatml_fallback_when_tokenizer_has_no_template() -> Result<()> {
-        let tok_json = r#"{"model":{"vocab":{"<unk>":0,"<s>":1,"</s>":2,"hi":3}}}"#;
-        let tok = Tokenizer::from_json_text(Path::new("tokenizer.json"), tok_json, None)?;
-        let config: Lfm2Config = serde_json::from_str(
-            r#"{"hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"vocab_size":4}"#,
-        )?;
-
-        let (_, note) = build_generate_prompt(&tok, &config, false, None, "hi")?;
-        let Some(note) = note else {
-            return Err("must warn when falling back to ChatML".into());
-        };
-        assert!(note.contains("ChatML"), "{note}");
-
-        let (_, raw_note) = build_generate_prompt(&tok, &config, true, None, "hi")?;
-        assert!(raw_note.is_none());
-
-        let with_tpl = Tokenizer::from_json_text(
-            Path::new("tokenizer.json"),
-            tok_json,
-            Some(
-                r#"{"chat_template":"{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant: "}"#,
-            ),
-        )?;
-        let (_, tpl_note) = build_generate_prompt(&with_tpl, &config, false, None, "hi")?;
-        assert!(
-            tpl_note.is_none(),
-            "no fallback note when model has a Jinja template"
-        );
-        Ok(())
     }
 }

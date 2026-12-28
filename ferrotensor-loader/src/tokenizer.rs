@@ -312,8 +312,10 @@ impl Tokenizer {
     }
 
     /// Loads a tokenizer from `tokenizer.json` text with optional
-    /// `tokenizer_config.json`, `config.json`, standalone `chat_template.jinja`,
-    /// fallback chat template text, and fallback `add_bos_token` setting.
+    /// `tokenizer_config.json`, `config.json`, standalone
+    /// `chat_template.jinja`, fallback template text (such as GGUF
+    /// `tokenizer.chat_template`), and fallback `add_bos_token` setting (such
+    /// as GGUF `tokenizer.ggml.add_bos_token`).
     pub fn from_json_text_with_config_and_templates(
         origin: &Path,
         tokenizer_json: &str,
@@ -338,12 +340,20 @@ impl Tokenizer {
         if let Some(text) = model_config {
             specials.config_eos_ids = config_eos_token_ids_from(text);
         }
-        let released_template = crate::chat_template::ChatTemplate::from_texts(
+        let released_template = match crate::chat_template::ChatTemplate::from_texts(
             chat_template_jinja,
             tokenizer_config,
             fallback_chat_template,
-        )
-        .map_err(|e| format!("Failed to parse chat template of {}: {e}", origin.display()))?;
+        ) {
+            Ok(template) => template,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot parse chat template of {}: {e}",
+                    origin.display()
+                );
+                None
+            }
+        };
         let mut tok = Self::from_json(origin, tokenizer_json, &specials)?;
         tok.released_template = released_template;
         tok.add_bos_token = specials.add_bos_token.or(fallback_add_bos_token);
@@ -3122,6 +3132,45 @@ mod tests {
             .render_released_messages(&[("developer", "Rules"), ("user", "Hi")])?
             .ok_or("expected rendered prompt")?;
         assert_eq!(dev_rendered, "[DEV]Rules[/DEV][user]Hi");
+        Ok(())
+    }
+
+    #[test]
+    fn unparseable_chat_template_warns_and_leaves_tokenizer_usable() -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-tokenizer-bad-tpl-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        let mut json = byte_level_tokenizer_json();
+        json["model"]["vocab"]["<|im_start|>"] = serde_json::json!(259);
+        json["model"]["vocab"]["<|im_end|>"] = serde_json::json!(260);
+        std::fs::write(dir.join("tokenizer.json"), json.to_string())?;
+
+        // 1. Broken chat_template in tokenizer_config.json leaves Tokenizer::from_file usable.
+        let bad_cfg = serde_json::json!({
+            "bos_token": "<|im_start|>",
+            "eos_token": "<|im_end|>",
+            "chat_template": "{{ 1 + }}"
+        });
+        std::fs::write(dir.join("tokenizer_config.json"), bad_cfg.to_string())?;
+        let tok_cfg = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        assert!(!tok_cfg.has_released_chat_template());
+        assert_eq!(tok_cfg.chat_template(), Some(ChatTemplate::ChatMl));
+        let ids = tok_cfg.encode("hello")?;
+        assert!(!ids.is_empty());
+        assert_eq!(tok_cfg.decode(&ids)?, "hello");
+
+        // 2. Broken standalone chat_template.jinja also leaves Tokenizer::from_file usable.
+        std::fs::write(dir.join("chat_template.jinja"), "{% if %}")?;
+        let tok_jinja = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        assert!(!tok_jinja.has_released_chat_template());
+        assert_eq!(tok_jinja.decode(&tok_jinja.encode("hello")?)?, "hello");
+
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }
