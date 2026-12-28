@@ -128,3 +128,67 @@ fn a_model_directory_gives_its_template_and_its_special_tokens() {
     assert!(broken.to_string().contains("line 1"), "{broken}");
     std::fs::remove_dir_all(&dir).expect("the directory goes");
 }
+
+#[test]
+fn hostile_templates_hit_bounds_without_overflow_or_panic() {
+    let render = |source: &str| ChatTemplate::parse(source)?.render(Value::None, None, Vec::new());
+
+    // Deeply nested assignment target hits parser depth cap.
+    let nested_target = format!("{{% set {}a{} = 1 %}}", "(".repeat(200), ")".repeat(200));
+    assert!(render(&nested_target).is_err());
+
+    // Mixed incomparable keys in a large list return an error cleanly without panicking.
+    let mut mixed = String::from("{{ [");
+    for i in 0..32 {
+        if i > 0 {
+            mixed.push_str(", ");
+        }
+        if i % 2 == 0 {
+            mixed.push_str(&i.to_string());
+        } else {
+            mixed.push_str("\"a\"");
+        }
+    }
+    mixed.push_str("] | sort }}");
+    assert!(render(&mixed).is_err());
+
+    // Nested large loops stop at the step budget.
+    let spin = "{% for i in range(5000) %}{% for j in range(5000) %}{% endfor %}{% endfor %}";
+    assert!(render(spin).is_err());
+
+    // Exponential string growth via namespace hits the output limit before OOM.
+    let bomb = "{% set ns = namespace(x='aaaaaaaa') %}{% for _ in range(40) %}{% set ns.x = ns.x + ns.x %}{% endfor %}{{ ns.x }}";
+    assert!(render(bomb).is_err());
+
+    // Deeply nested value built in a loop fails cleanly on ==, <, and tojson,
+    // and truncates cleanly in repr without stack overflow.
+    let deep_eq = "{% set ns = namespace(x=[]) %}{% for _ in range(100) %}{% set ns.x = [ns.x] %}{% endfor %}{{ ns.x == ns.x }}";
+    assert!(render(deep_eq).is_err());
+    let deep_cmp = "{% set a = namespace(x=[]) %}{% set b = namespace(x=[1]) %}{% for _ in range(100) %}{% set a.x = [a.x] %}{% set b.x = [b.x] %}{% endfor %}{{ a.x < b.x }}";
+    assert!(render(deep_cmp).is_err());
+    let deep_json = "{% set ns = namespace(x=[]) %}{% for _ in range(100) %}{% set ns.x = [ns.x] %}{% endfor %}{{ ns.x | tojson }}";
+    assert!(render(deep_json).is_err());
+    let deep_repr = "{% set ns = namespace(x=[]) %}{% for _ in range(100) %}{% set ns.x = [ns.x] %}{% endfor %}{{ ns.x }}";
+    assert!(render(deep_repr).expect("bounded repr").contains("..."));
+
+    // Truncated hex and unicode escapes are rejected.
+    for bad in ["{{ '\\x4' }}", "{{ '\\u12' }}", "{{ '\\U0001' }}"] {
+        assert!(ChatTemplate::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn jinja_file_overrides_tokenizer_config_tool_use_template() {
+    let cfg = r#"{"chat_template": [{"name": "default", "template": "d"}, {"name": "tool_use", "template": "t"}]}"#;
+    let (template, _) = ChatTemplate::from_texts(Some("override"), Some(cfg), None)
+        .expect("parse")
+        .expect("present");
+    let rendered = template
+        .render(
+            Value::list(Vec::new()),
+            Some(Value::list(Vec::new())),
+            Vec::new(),
+        )
+        .expect("render");
+    assert_eq!(rendered, "override");
+}

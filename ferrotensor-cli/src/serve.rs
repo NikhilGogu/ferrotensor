@@ -792,10 +792,9 @@ fn message_text(content: Option<&Value>, index: usize) -> ApiResult<String> {
     }
 }
 
-/// The conversation formatted with `template`, ending with the open assistant
-/// turn.
-fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<String> {
-    let mut pairs: Vec<(&str, String)> = Vec::with_capacity(messages.len());
+/// Validates the request's `messages` array into `(role, content)` pairs.
+fn parse_chat_messages(messages: &[Value]) -> ApiResult<Vec<(&'static str, String)>> {
+    let mut pairs: Vec<(&'static str, String)> = Vec::with_capacity(messages.len());
     let mut last_role = "";
     for (index, message) in messages.iter().enumerate() {
         let Some(message) = message.as_object() else {
@@ -804,13 +803,14 @@ fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<S
             )));
         };
         let role = match message.get("role").and_then(Value::as_str) {
-            Some("system" | "developer") => "system",
+            Some("system") => "system",
+            Some("developer") => "developer",
             Some("user") => "user",
             Some("assistant") => "assistant",
             Some(other) => {
                 return Err(ApiError::invalid(format!(
-                "messages[{index}].role {other:?} is not supported; use system, user or assistant"
-            )))
+                    "messages[{index}].role {other:?} is not supported; use system, developer, user or assistant"
+                )));
             }
             None => {
                 return Err(ApiError::invalid(format!(
@@ -827,7 +827,17 @@ fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<S
             "the last message must have the role user",
         ));
     }
-    let refs: Vec<(&str, &str)> = pairs.iter().map(|(r, t)| (*r, t.as_str())).collect();
+    Ok(pairs)
+}
+
+/// The conversation formatted with `template`, ending with the open assistant
+/// turn.
+fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<String> {
+    let pairs = parse_chat_messages(messages)?;
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(r, t)| (if *r == "developer" { "system" } else { *r }, t.as_str()))
+        .collect();
     Ok(template.format_messages(&refs))
 }
 
@@ -2859,5 +2869,47 @@ mod tests {
         said.text = "checking".into();
         let with_text = completion_json(&ids(), &said, "tool_calls", usage(10, 4));
         assert_eq!(with_text["choices"][0]["message"]["content"], "checking");
+    }
+
+    #[test]
+    fn model_jinja_template_renders_developer_role_as_system() -> std::result::Result<(), String> {
+        let tok_json = r#"{"model":{"vocab":{"<unk>":0,"<s>":1,"</s>":2,"hi":3}}}"#;
+        let cfg = serde_json::json!({
+            "chat_template": "{% for m in messages %}{% if m.role == 'system' %}[SYS]{{ m.content }}[/SYS]{% elif m.role == 'user' %}[USR]{{ m.content }}[/USR]{% endif %}{% endfor %}[AST]"
+        });
+        let tok = Tokenizer::from_json_text(
+            std::path::Path::new("tokenizer.json"),
+            tok_json,
+            Some(&cfg.to_string()),
+        )?;
+        let (tpl, src) = tok
+            .released_chat_template()
+            .ok_or("expected released template")?;
+        let mut defs = defaults();
+        defs.template = Template::Model(Arc::new(ChatFormat::new(tpl.clone(), src, &tok)));
+        let body = r#"{"messages":[{"role":"developer","content":"Be brief."},{"role":"user","content":"Hi"}]}"#;
+        let req = ChatRequest::parse(body.as_bytes(), &defs).map_err(|e| e.message)?;
+        assert_eq!(req.prompt, "[SYS]Be brief.[/SYS][USR]Hi[/USR][AST]");
+
+        // A template that explicitly handles `developer` receives it untouched.
+        let dev_cfg = serde_json::json!({
+            "chat_template": "{% for m in messages %}{% if m.role == 'developer' %}[DEV]{{ m.content }}[/DEV]{% elif m.role == 'user' %}[USR]{{ m.content }}[/USR]{% endif %}{% endfor %}[AST]"
+        });
+        let tok_dev = Tokenizer::from_json_text(
+            std::path::Path::new("tokenizer.json"),
+            tok_json,
+            Some(&dev_cfg.to_string()),
+        )?;
+        let (dev_tpl, dev_src) = tok_dev
+            .released_chat_template()
+            .ok_or("expected released template")?;
+        defs.template = Template::Model(Arc::new(ChatFormat::new(
+            dev_tpl.clone(),
+            dev_src,
+            &tok_dev,
+        )));
+        let req_dev = ChatRequest::parse(body.as_bytes(), &defs).map_err(|e| e.message)?;
+        assert_eq!(req_dev.prompt, "[DEV]Be brief.[/DEV][USR]Hi[/USR][AST]");
+        Ok(())
     }
 }

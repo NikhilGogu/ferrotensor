@@ -313,7 +313,12 @@ fn tokens(text: &str, close: &str, line: usize) -> Result<(Vec<Token>, usize, Op
             at += len;
         } else if let Some(op) = OPERATORS.into_iter().find(|op| rest.starts_with(op)) {
             match op {
-                "[" | "(" | "{" => open += 1,
+                "[" | "(" | "{" => {
+                    if open >= MAX_DEPTH {
+                        return error(line, "brackets nest too deeply");
+                    }
+                    open += 1;
+                }
                 "]" | ")" | "}" => {
                     let Some(left) = open.checked_sub(1) else {
                         return error(line, format!("{op} closes nothing"));
@@ -380,7 +385,9 @@ fn string(text: &str, line: usize) -> Result<(String, usize)> {
         let Some((_, c)) = chars.next() else { break };
         let mut code = |digits: usize| {
             let text: String = chars.by_ref().take(digits).map(|(_, c)| c).collect();
-            u32::from_str_radix(&text, 16).ok().and_then(char::from_u32)
+            (text.len() == digits)
+                .then(|| u32::from_str_radix(&text, 16).ok().and_then(char::from_u32))
+                .flatten()
         };
         let escaped = match c {
             'n' => Some('\n'),
@@ -693,6 +700,10 @@ impl Tokens {
 
     /// `a`, `a.b` or `a, b`, in parentheses or not.
     fn target(&mut self) -> Result<Target> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return error(self.line, "an assignment target nests too deeply");
+        }
         let mut parts = Vec::new();
         loop {
             parts.push(if self.skip("(") {
@@ -711,6 +722,7 @@ impl Tokens {
                 break;
             }
         }
+        self.depth -= 1;
         Ok(match <[Target; 1]>::try_from(parts) {
             Ok([one]) => one,
             Err(parts) => Target::Tuple(parts),

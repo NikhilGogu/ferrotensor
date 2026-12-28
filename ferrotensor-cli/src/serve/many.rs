@@ -151,9 +151,11 @@ impl Desk {
     }
 
     fn encode(&self, prompt: &str) -> ApiResult<Vec<u32>> {
-        // A released template or the Qwen4 template writes the start token itself.
+        // A released template honors add_bos_token and tokenizer post-processing;
+        // the Qwen4 template writes its start markers directly.
         let ids = match (&self.format, self.builtin, self.qwen4_tags.is_some()) {
-            (Some(_), _, _) | (_, _, true) => self.tokenizer.encode_continuation(prompt),
+            (Some(_), _, false) => self.tokenizer.encode_released_prompt(prompt),
+            (_, _, true) => self.tokenizer.encode_continuation(prompt),
             (None, Some(t), false) => self.tokenizer.encode_templated(t, prompt),
             (None, None, false) => self.tokenizer.encode(prompt),
         };

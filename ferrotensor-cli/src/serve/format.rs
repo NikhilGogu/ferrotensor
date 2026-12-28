@@ -38,6 +38,10 @@ pub(super) struct ChatFormat {
     template: ChatTemplate,
     /// Whether the template reads a `response_format`.
     response_format: bool,
+    /// Whether the template reads `tools` or emits structured tool calls.
+    tools: bool,
+    /// Whether the template checks for the `developer` role directly.
+    knows_developer: bool,
     style: Style,
 }
 
@@ -67,7 +71,7 @@ pub(super) struct Prompted {
 
 /// The parts of `message` as a template expects them: its text in one string, and the
 /// arguments of its tool calls as an object, where the API has a string of JSON.
-fn normal(message: &Value, index: usize) -> ApiResult<Value> {
+fn normal(message: &Value, index: usize, knows_developer: bool) -> ApiResult<Value> {
     let Value::Dict(pairs) = message else {
         return Err(ApiError::invalid(format!(
             "messages[{index}] must be an object"
@@ -83,6 +87,9 @@ fn normal(message: &Value, index: usize) -> ApiResult<Value> {
     let mut content = Value::str("");
     for (key, value) in pairs.iter() {
         match (&**key, value) {
+            ("role", Value::Str(r)) if &**r == "developer" && !knows_developer => {
+                out.push((key.clone(), Value::str("system")));
+            }
             ("content", Value::None | Value::Str(_)) => {
                 if let Value::Str(_) = value {
                     content = value.clone();
@@ -187,9 +194,13 @@ impl ChatFormat {
             _ if [THINK.0, CALL.0].iter().any(|tag| source.contains(tag)) => Style::Tagged,
             _ => Style::Plain,
         };
+        let knows_developer = template.handles_developer_role();
+        let tools = source.contains("tools") || !matches!(style, Style::Plain);
         Self {
             template,
             response_format: source.contains("response_format"),
+            tools,
+            knows_developer,
             style,
         }
     }
@@ -202,13 +213,25 @@ impl ChatFormat {
             .messages
             .iter()
             .enumerate()
-            .map(|(i, m)| normal(m, i))
+            .map(|(i, m)| normal(m, i, self.knows_developer))
             .collect::<ApiResult<Vec<_>>>()?;
         let last = messages.last().and_then(|m| m.get("role"));
         if last.and_then(Value::as_str) == Some("assistant") {
             return Err(ApiError::invalid(
                 "the last message must not have the role assistant",
             ));
+        }
+        if !self.tools {
+            if body.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
+                return Err(ApiError::invalid("tools is not supported by this model"));
+            }
+            if let Some(choice) = body.tool_choice.as_ref().filter(|v| !matches!(v, Value::None)) {
+                if choice.as_str() != Some("none") {
+                    return Err(ApiError::invalid(
+                        "tool_choice is not supported by this model",
+                    ));
+                }
+            }
         }
         let choice = match &body.tool_choice {
             None | Some(Value::None) => "auto",
@@ -1057,5 +1080,32 @@ mod tests {
             .prompt(body.as_bytes())
             .expect_err("refused");
         assert!(error.message.contains("roles must alternate"));
+    }
+
+    #[test]
+    fn plain_template_without_tools_rejects_tools_and_tool_choice() {
+        let chatml = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n";
+        let fmt = format(chatml).0;
+        let user = r#""messages": [{"role": "user", "content": "Hi"}]"#;
+        let err_tools = fmt
+            .prompt(format!(r#"{{{user}, {TOOLS}}}"#).as_bytes())
+            .expect_err("tools must be rejected");
+        assert_eq!(err_tools.status, 400);
+        assert!(err_tools.message.contains("tools"), "{}", err_tools.message);
+
+        let err_choice = fmt
+            .prompt(format!(r#"{{{user}, "tool_choice": "auto"}}"#).as_bytes())
+            .expect_err("tool_choice must be rejected");
+        assert_eq!(err_choice.status, 400);
+        assert!(
+            err_choice.message.contains("tool_choice"),
+            "{}",
+            err_choice.message
+        );
+
+        let ok = fmt
+            .prompt(format!(r#"{{{user}, "tools": [], "tool_choice": "none"}}"#).as_bytes())
+            .expect("empty tools and tool_choice none must be allowed");
+        assert!(ok.text.contains("Hi"));
     }
 }

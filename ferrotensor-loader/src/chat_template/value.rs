@@ -6,6 +6,12 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex};
 
+/// Maximum nesting depth when comparing, formatting, or serializing values.
+pub(super) const MAX_VALUE_DEPTH: usize = 64;
+
+/// Maximum byte length of a single rendered `repr` or JSON string.
+pub(super) const MAX_VALUE_TEXT: usize = 256 << 20;
+
 /// A value of a template: what a request or a configuration gives it, or what
 /// the template computes.
 ///
@@ -171,25 +177,50 @@ impl Value {
         }
     }
 
-    /// Whether the two are equal, as `==` of Python says.
-    pub(super) fn equals(&self, other: &Value) -> bool {
-        match (self, other) {
+    /// Whether the two are equal, failing if container nesting exceeds
+    /// [`MAX_VALUE_DEPTH`].
+    pub(super) fn equals_checked(&self, other: &Value) -> Result<bool, TemplateError> {
+        self.equals_at(other, 0)
+    }
+
+    fn equals_at(&self, other: &Value, depth: usize) -> Result<bool, TemplateError> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(TemplateError::new("a value nests too deeply"));
+        }
+        Ok(match (self, other) {
             (Self::Undefined, Self::Undefined) | (Self::None, Self::None) => true,
             (Self::Str(a), Self::Str(b)) => a == b,
             (Self::List(a), Self::List(b)) | (Self::Tuple(a), Self::Tuple(b)) => {
-                a.len() == b.len() && a.iter().zip(&**b).all(|(a, b)| a.equals(b))
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                for (a, b) in a.iter().zip(&**b) {
+                    if !a.equals_at(b, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                true
             }
             (Self::Dict(a), Self::Dict(b)) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .all(|(k, v)| other.get(k).is_some_and(|w| v.equals(w)))
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                for (k, v) in a.iter() {
+                    let Some(w) = other.get(k) else {
+                        return Ok(false);
+                    };
+                    if !v.equals_at(w, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                true
             }
             (Self::Namespace(a), Self::Namespace(b)) => Arc::ptr_eq(&a.0, &b.0),
             _ => match (self.integer(), other.integer()) {
                 (Some(a), Some(b)) => a == b,
                 _ => matches!((self.number(), other.number()), (Some(a), Some(b)) if a == b),
             },
-        }
+        })
     }
 
     /// The items a loop runs over: those of a list, the keys of an object, the
@@ -219,14 +250,22 @@ impl Value {
             Self::Str(s) => s.to_string(),
             other => {
                 let mut out = String::new();
-                other.repr(&mut out);
+                other.repr(&mut out, 0);
                 out
             }
         }
     }
 
-    /// Appends what Python's `repr` gives.
-    fn repr(&self, out: &mut String) {
+    /// Appends what Python's `repr` gives, bounded by [`MAX_VALUE_DEPTH`] and
+    /// [`MAX_VALUE_TEXT`].
+    fn repr(&self, out: &mut String, depth: usize) {
+        if out.len() > MAX_VALUE_TEXT {
+            return;
+        }
+        if depth > MAX_VALUE_DEPTH {
+            out.push_str("...");
+            return;
+        }
         match self {
             Self::Undefined => {}
             Self::None => out.push_str("None"),
@@ -240,10 +279,13 @@ impl Value {
                 let tuple = matches!(self, Self::Tuple(_));
                 out.push(if tuple { '(' } else { '[' });
                 for (i, item) in items.iter().enumerate() {
+                    if out.len() > MAX_VALUE_TEXT {
+                        break;
+                    }
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    item.repr(out);
+                    item.repr(out, depth + 1);
                 }
                 out.push_str(match (tuple, items.len()) {
                     (true, 1) => ",)",
@@ -254,12 +296,15 @@ impl Value {
             Self::Dict(pairs) => {
                 out.push('{');
                 for (i, (key, value)) in pairs.iter().enumerate() {
+                    if out.len() > MAX_VALUE_TEXT {
+                        break;
+                    }
                     if i > 0 {
                         out.push_str(", ");
                     }
                     repr_str(key, out);
                     out.push_str(": ");
-                    value.repr(out);
+                    value.repr(out, depth + 1);
                 }
                 out.push('}');
             }
@@ -285,6 +330,12 @@ impl Value {
         depth: usize,
         out: &mut String,
     ) -> Result<(), TemplateError> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(TemplateError::new("a value nests too deeply"));
+        }
+        if out.len() > MAX_VALUE_TEXT {
+            return Err(TemplateError::new("the JSON text is too long"));
+        }
         let line = |out: &mut String, depth: usize| {
             if let Some(indent) = &style.indent {
                 out.push('\n');

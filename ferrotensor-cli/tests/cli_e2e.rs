@@ -5154,3 +5154,26 @@ fn train_lite_keeps_explicit_user_settings() {
         "{map2:?}"
     );
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn generate_names_fallback_template_when_tokenizer_has_none() {
+    let model = model_dir("generate-chatml-note");
+    let run = ferrotensor(&[
+        "generate",
+        "--model",
+        s(model.path()),
+        "--prompt",
+        "w5",
+        "--max-new-tokens",
+        "1",
+        "--temperature",
+        "0",
+    ]);
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("ChatML"),
+        "expected stderr note naming ChatML fallback, got: {stderr}"
+    );
+}

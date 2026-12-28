@@ -2,7 +2,7 @@
 
 use super::builtins;
 use super::parse::{Args, Binary, Compare, Expr, Macro, Stmt, Target};
-use super::value::{Callable, Namespace, Value};
+use super::value::{Callable, Namespace, Value, MAX_VALUE_DEPTH};
 use super::TemplateError;
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,8 +12,14 @@ pub(super) type Result<T> = std::result::Result<T, TemplateError>;
 /// How deep macros may call each other, which bounds the stack.
 const MAX_CALLS: usize = 40;
 
-/// The most characters a template may print.
-const MAX_OUTPUT: usize = 256 << 20;
+/// The most bytes a template or intermediate string may hold.
+pub(super) const MAX_OUTPUT: usize = 256 << 20;
+
+/// The most elements an intermediate list or tuple concatenation may hold.
+const MAX_COLLECTION: usize = 1_000_000;
+
+/// The most evaluation steps a single template render may execute.
+const MAX_STEPS: usize = 1_000_000;
 
 pub(super) fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(TemplateError::new(message))
@@ -76,6 +82,7 @@ pub(super) struct Machine<'a> {
     /// The template's own variables, then those of each block inside.
     scopes: Vec<Scope>,
     calls: usize,
+    steps: usize,
     /// Seconds since 1970, for `strftime_now`.
     now: u64,
 }
@@ -86,8 +93,17 @@ impl<'a> Machine<'a> {
             context,
             scopes: vec![Scope::new()],
             calls: 0,
+            steps: 0,
             now,
         }
+    }
+
+    pub(super) fn tick(&mut self) -> Result<()> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return fail("the template runs too many steps");
+        }
+        Ok(())
     }
 
     pub(super) fn now(&self) -> u64 {
@@ -114,6 +130,13 @@ impl<'a> Machine<'a> {
     }
 
     fn set(&mut self, target: &Target, value: Value) -> Result<()> {
+        self.set_at(target, value, 0)
+    }
+
+    fn set_at(&mut self, target: &Target, value: Value, depth: usize) -> Result<()> {
+        if depth > MAX_VALUE_DEPTH {
+            return fail("an assignment target nests too deeply");
+        }
         match target {
             Target::Name(name) => {
                 if let Some(scope) = self.scopes.last_mut() {
@@ -144,7 +167,7 @@ impl<'a> Machine<'a> {
                 targets
                     .iter()
                     .zip(items)
-                    .try_for_each(|(target, item)| self.set(target, item))
+                    .try_for_each(|(target, item)| self.set_at(target, item, depth + 1))
             }
         }
     }
@@ -171,6 +194,7 @@ impl<'a> Machine<'a> {
     }
 
     fn statement(&mut self, stmt: &Stmt, out: &mut String) -> Result<Flow> {
+        self.tick()?;
         match stmt {
             Stmt::Text(text) => out.push_str(text),
             Stmt::Print(value) => match self.eval(value)? {
@@ -196,6 +220,7 @@ impl<'a> Machine<'a> {
                 if let Some(filter) = filter {
                     let mut kept = Vec::with_capacity(items.len());
                     for item in items {
+                        self.tick()?;
                         self.scopes.push(Scope::new());
                         let keep = self
                             .set(target, item.clone())
@@ -284,6 +309,7 @@ impl<'a> Machine<'a> {
         let int = |n: usize| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
         let name: Arc<str> = Arc::from("loop");
         for (i, item) in items.iter().enumerate() {
+            self.tick()?;
             let near = |at: Option<usize>| {
                 let item = at.and_then(|at| items.get(at));
                 item.cloned().unwrap_or_default()
@@ -327,6 +353,7 @@ impl<'a> Machine<'a> {
 
     /// The value of `expr`.
     pub(super) fn eval(&mut self, expr: &Expr) -> Result<Value> {
+        self.tick()?;
         Ok(match expr {
             Expr::Const(value) => value.clone(),
             Expr::Name(name) => self.lookup(name),
@@ -479,6 +506,7 @@ impl<'a> Machine<'a> {
     /// The text a macro prints. Its body sees its parameters and the variables of
     /// the template, but not those of the blocks around the call.
     fn call_macro(&mut self, m: &Macro, args: Given) -> Result<Value> {
+        self.tick()?;
         if self.calls >= MAX_CALLS {
             return fail(format!("the macro {} calls itself too deeply", m.name));
         }
@@ -648,16 +676,30 @@ fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Result<Value> 
 /// `left op right` by Python's rules.
 pub(super) fn binary(op: Binary, left: &Value, right: &Value) -> Result<Value> {
     if op == Binary::Concat {
-        return Ok(Value::str(left.display() + &right.display()));
+        let a = left.display();
+        let b = right.display();
+        if a.len().saturating_add(b.len()) > MAX_OUTPUT {
+            return fail("a text is too long");
+        }
+        return Ok(Value::str(a + &b));
     }
     match (op, left, right) {
         (Binary::Add, Value::Str(a), Value::Str(b)) => {
+            if a.len().saturating_add(b.len()) > MAX_OUTPUT {
+                return fail("a text is too long");
+            }
             return Ok(Value::str(format!("{a}{b}")));
         }
         (Binary::Add, Value::List(a), Value::List(b)) => {
+            if a.len().saturating_add(b.len()) > MAX_COLLECTION {
+                return fail("a list is too long");
+            }
             return Ok(Value::list(a.iter().chain(&**b).cloned().collect()));
         }
         (Binary::Add, Value::Tuple(a), Value::Tuple(b)) => {
+            if a.len().saturating_add(b.len()) > MAX_COLLECTION {
+                return fail("a tuple is too long");
+            }
             return Ok(Value::tuple(a.iter().chain(&**b).cloned().collect()));
         }
         (Binary::Mul, Value::Str(s), n) | (Binary::Mul, n, Value::Str(s)) => {
@@ -728,12 +770,19 @@ pub(super) fn binary(op: Binary, left: &Value, right: &Value) -> Result<Value> {
 
 /// The order of two values that have one.
 pub(super) fn order(left: &Value, right: &Value) -> Result<Ordering> {
+    order_at(left, right, 0)
+}
+
+fn order_at(left: &Value, right: &Value, depth: usize) -> Result<Ordering> {
+    if depth > MAX_VALUE_DEPTH {
+        return fail("a value nests too deeply");
+    }
     let found = match (left, right) {
         (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
         (Value::List(a), Value::List(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
             for (a, b) in a.iter().zip(&**b) {
-                if !a.equals(b) {
-                    return order(a, b);
+                if !a.equals_checked(b)? {
+                    return order_at(a, b, depth + 1);
                 }
             }
             Some(a.len().cmp(&b.len()))
@@ -758,8 +807,8 @@ pub(super) fn order(left: &Value, right: &Value) -> Result<Ordering> {
 
 pub(super) fn compare(op: Compare, left: &Value, right: &Value) -> Result<bool> {
     Ok(match op {
-        Compare::Eq => left.equals(right),
-        Compare::Ne => !left.equals(right),
+        Compare::Eq => left.equals_checked(right)?,
+        Compare::Ne => !left.equals_checked(right)?,
         Compare::Lt => order(left, right)?.is_lt(),
         Compare::Le => order(left, right)?.is_le(),
         Compare::Gt => order(left, right)?.is_gt(),
@@ -777,7 +826,14 @@ fn contains(container: &Value, value: &Value) -> Result<bool> {
             Value::Str(part) => Ok(text.contains(&**part)),
             other => fail(format!("{} cannot be in a string", other.kind())),
         },
-        Value::List(items) | Value::Tuple(items) => Ok(items.iter().any(|item| item.equals(value))),
+        Value::List(items) | Value::Tuple(items) => {
+            for item in items.iter() {
+                if item.equals_checked(value)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         Value::Dict(_) => Ok(value
             .as_str()
             .is_some_and(|key| container.get(key).is_some())),

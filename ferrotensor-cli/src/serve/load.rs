@@ -100,7 +100,13 @@ pub(super) async fn load(args: &ServeArgs) -> Result<Served> {
         None => (Released::default(), None),
     };
     let token = |token: &str| tokenizer.vocab.get(token).copied();
-    let source = dir.as_deref().map(template_source).unwrap_or_default();
+    let (template, source) = match template {
+        Some(t) => (Some(t), dir.as_deref().map(template_source).unwrap_or_default()),
+        None => match tokenizer.released_chat_template() {
+            Some((t, src)) => (Some(t.clone()), src.to_owned()),
+            None => (None, String::new()),
+        },
+    };
     let format = template.map(|t| ChatFormat::new(t, &source, &tokenizer));
     let builtin = format
         .is_none()
@@ -117,6 +123,7 @@ pub(super) async fn load(args: &ServeArgs) -> Result<Served> {
         Some(Ids::Several(ids)) => stop.extend(ids),
         None => {}
     }
+    stop.extend(tokenizer.released_chat_stop_tokens());
     stop.extend(token("<|endoftext|>"));
     if let Some(builtin) = builtin.or_else(|| tokenizer.chat_template()) {
         stop.extend(token(builtin.stop_token()));

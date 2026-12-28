@@ -3,10 +3,9 @@
 //! dicts that chat templates call. An unknown one is an error, so that no prompt
 //! is silently wrong.
 
-use super::eval::{binary, compare, fail, namespace, order, Given, Machine, Result};
+use super::eval::{binary, compare, fail, namespace, order, Given, Machine, Result, MAX_OUTPUT};
 use super::parse::{Binary, Compare};
 use super::value::{JsonStyle, Pairs, Value};
-use super::TemplateError;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -299,12 +298,20 @@ pub(super) fn method(value: &Value, name: &str, args: Given) -> Result<Value> {
             let [wanted] = args.bind(name, ["value"])?;
             let wanted = wanted.unwrap_or_default();
             if name == "count" {
-                return Ok(count(list.iter().filter(|v| v.equals(&wanted)).count()));
+                let mut found = 0_usize;
+                for v in list.iter() {
+                    if v.equals_checked(&wanted)? {
+                        found += 1;
+                    }
+                }
+                return Ok(count(found));
             }
-            match list.iter().position(|v| v.equals(&wanted)) {
-                Some(i) => Ok(count(i)),
-                None => fail(format!("{} is not in the list", wanted.display())),
+            for (i, v) in list.iter().enumerate() {
+                if v.equals_checked(&wanted)? {
+                    return Ok(count(i));
+                }
             }
+            fail(format!("{} is not in the list", wanted.display()))
         }
         other => fail(format!("{} has no method {name}", other.kind())),
     }
@@ -390,11 +397,44 @@ fn split(s: &str, separator: Option<Value>, most: i64, last: bool) -> Result<Vec
     Ok(pieces.into_iter().map(Value::str).collect())
 }
 
-fn replace(s: &str, old: &str, new: &str, most: i64) -> Value {
-    match usize::try_from(most) {
-        Ok(most) => Value::str(s.replacen(old, new, most)),
-        Err(_) => Value::str(s.replace(old, new)),
+fn replace(s: &str, old: &str, new: &str, most: i64) -> Result<Value> {
+    let limit = usize::try_from(most).ok();
+    if new.len() > old.len() {
+        let hits = if old.is_empty() {
+            s.chars().count() + 1
+        } else {
+            s.matches(old).count()
+        };
+        let hits = limit.map_or(hits, |max| hits.min(max));
+        let grown = s
+            .len()
+            .saturating_add(hits.saturating_mul(new.len() - old.len()));
+        if grown > MAX_OUTPUT {
+            return fail("a text is too long");
+        }
     }
+    Ok(match limit {
+        Some(most) => Value::str(s.replacen(old, new, most)),
+        None => Value::str(s.replace(old, new)),
+    })
+}
+
+fn join_bounded<S: AsRef<str>>(parts: &[S], sep: &str) -> Result<Value> {
+    let sep_bytes = sep.len().saturating_mul(parts.len().saturating_sub(1));
+    let total = parts.iter().fold(sep_bytes, |acc, part| {
+        acc.saturating_add(part.as_ref().len())
+    });
+    if total > MAX_OUTPUT {
+        return fail("a text is too long");
+    }
+    let mut out = String::with_capacity(total);
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(part.as_ref());
+    }
+    Ok(Value::str(out))
 }
 
 /// The first letter in upper case and the others in lower case.
@@ -497,7 +537,7 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
             let [old, new, most] = args.bind(name, ["old", "new", "count"])?;
             let old = text(old.unwrap_or_default(), name)?;
             let new = text(new.unwrap_or_default(), name)?;
-            Ok(replace(s, &old, &new, whole(most, -1, name)?))
+            replace(s, &old, &new, whole(most, -1, name)?)
         }
         "upper" => Ok(Value::str(s.to_uppercase())),
         "lower" => Ok(Value::str(s.to_lowercase())),
@@ -529,7 +569,7 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
                 .into_iter()
                 .map(|part| text(part, name))
                 .collect::<Result<Vec<_>>>()?;
-            Ok(Value::str(parts.join(s)))
+            join_bounded(&parts, s)
         }
         "isdigit" => Ok(all(char::is_numeric)),
         "isalpha" => Ok(all(char::is_alphabetic)),
@@ -579,10 +619,10 @@ pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Bool(_), _) | (_, Value::Bool(_)) => false,
             (Value::Int(_), Value::Float(_)) | (Value::Float(_), Value::Int(_)) => false,
-            (a, b) => a.equals(b),
+            (a, b) => a.equals_checked(b)?,
         },
-        "eq" | "equalto" => value.equals(argument()?),
-        "ne" => !value.equals(argument()?),
+        "eq" | "equalto" => value.equals_checked(argument()?)?,
+        "ne" => !value.equals_checked(argument()?)?,
         "lt" | "lessthan" => compare(Compare::Lt, value, argument()?)?,
         "le" => compare(Compare::Le, value, argument()?)?,
         "gt" | "greaterthan" => compare(Compare::Gt, value, argument()?)?,
@@ -627,21 +667,46 @@ fn key(value: &Value, attribute: Option<&Value>, cased: bool) -> Value {
     }
 }
 
-/// `items` in the order of their keys, by an order that does not move equal ones.
+/// `items` in the order of their keys, by a stable fallible merge sort.
 fn sorted(items: Vec<Value>, by: impl Fn(&Value) -> Value, reverse: bool) -> Result<Value> {
     let mut keyed: Vec<(Value, Value)> = items.into_iter().map(|v| (by(&v), v)).collect();
-    let mut failed: Option<TemplateError> = None;
-    keyed.sort_by(|(a, _), (b, _)| {
-        let found = if reverse { order(b, a) } else { order(a, b) };
-        found.unwrap_or_else(|e| {
-            failed = Some(e);
-            Ordering::Equal
-        })
-    });
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(Value::list(keyed.into_iter().map(|(_, v)| v).collect())),
+    let mut scratch = Vec::with_capacity(keyed.len());
+    merge_sort_fallible(&mut keyed, &mut scratch, reverse)?;
+    Ok(Value::list(keyed.into_iter().map(|(_, v)| v).collect()))
+}
+
+fn merge_sort_fallible(
+    items: &mut [(Value, Value)],
+    scratch: &mut Vec<(Value, Value)>,
+    reverse: bool,
+) -> Result<()> {
+    let len = items.len();
+    if len <= 1 {
+        return Ok(());
     }
+    let mid = len / 2;
+    merge_sort_fallible(&mut items[..mid], scratch, reverse)?;
+    merge_sort_fallible(&mut items[mid..], scratch, reverse)?;
+    scratch.clear();
+    let (mut i, mut j) = (0, mid);
+    while i < mid && j < len {
+        let cmp = if reverse {
+            order(&items[j].0, &items[i].0)?
+        } else {
+            order(&items[i].0, &items[j].0)?
+        };
+        if cmp != Ordering::Greater {
+            scratch.push(items[i].clone());
+            i += 1;
+        } else {
+            scratch.push(items[j].clone());
+            j += 1;
+        }
+    }
+    scratch.extend_from_slice(&items[i..mid]);
+    scratch.extend_from_slice(&items[j..len]);
+    items.clone_from_slice(scratch);
+    Ok(())
 }
 
 /// The arguments of `json.dumps` in the order Hugging Face's `tojson` has them.
@@ -738,6 +803,7 @@ fn map(machine: &mut Machine<'_>, value: &Value, mut args: Given) -> Result<Valu
     }
     let name = text(args.positional.remove(0), "map")?;
     for item in value.items()? {
+        machine.tick()?;
         let given = Given {
             positional: args.positional.clone(),
             named: args.named.clone(),
@@ -814,7 +880,7 @@ pub(super) fn filter(
             let [old, new, most] = args.bind(name, ["old", "new", "count"])?;
             let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
             let most = whole(most, -1, name)?;
-            Ok(replace(&shown(&value), &shown(&old), &shown(&new), most))
+            replace(&shown(&value), &shown(&old), &shown(&new), most)
         }
         "indent" => {
             let [width, first, blank] = args.bind(name, ["width", "first", "blank"])?;
@@ -828,22 +894,24 @@ pub(super) fn filter(
             };
             let (first, blank) = (is_true(first), is_true(blank));
             let text = shown(&value);
-            let lines: Vec<String> = text
-                .split('\n')
-                .enumerate()
-                .map(|(i, line)| {
-                    let padded = if i == 0 {
-                        first
-                    } else {
-                        blank || !line.is_empty()
-                    };
-                    if padded {
-                        format!("{pad}{line}")
-                    } else {
-                        line.to_string()
+            let mut total = text.len();
+            let mut lines = Vec::new();
+            for (i, line) in text.split('\n').enumerate() {
+                let padded = if i == 0 {
+                    first
+                } else {
+                    blank || !line.is_empty()
+                };
+                if padded {
+                    total = total.saturating_add(pad.len());
+                    if total > MAX_OUTPUT {
+                        return fail("a text is too long");
                     }
-                })
-                .collect();
+                    lines.push(format!("{pad}{line}"));
+                } else {
+                    lines.push(line.to_string());
+                }
+            }
             Ok(Value::str(lines.join("\n")))
         }
         "length" | "count" => match &value {
@@ -885,7 +953,7 @@ pub(super) fn filter(
                     None => item.display(),
                 })
                 .collect();
-            Ok(Value::str(parts.join(&separator)))
+            join_bounded(&parts, &separator)
         }
         "items" => match &value {
             Value::Undefined => Ok(Value::list(Vec::new())),
@@ -919,7 +987,14 @@ pub(super) fn filter(
             let (mut seen, mut out): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
             for item in value.items()? {
                 let k = key(&item, attribute.as_ref(), cased);
-                if !seen.iter().any(|s| s.equals(&k)) {
+                let mut duplicate = false;
+                for s in &seen {
+                    if s.equals_checked(&k)? {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if !duplicate {
                     seen.push(k);
                     out.push(item);
                 }

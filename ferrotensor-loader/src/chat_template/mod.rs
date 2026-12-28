@@ -34,7 +34,7 @@ mod value;
 pub use value::{JsonStyle, Value};
 
 use crate::LoaderError;
-use parse::Stmt;
+use parse::{Args, Expr, Stmt};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -90,6 +90,52 @@ impl ChatTemplate {
         self
     }
 
+    /// Reads a model's chat template from optional text sources:
+    /// `chat_template.jinja`, else `tokenizer_config.json`, else a fallback
+    /// template string (such as GGUF `tokenizer.chat_template`), returning both
+    /// the compiled template and its primary source text.
+    ///
+    /// # Errors
+    /// A [`LoaderError`] for invalid JSON or a template that cannot be parsed.
+    pub fn from_texts(
+        jinja_file: Option<&str>,
+        tokenizer_config: Option<&str>,
+        fallback_template: Option<&str>,
+    ) -> Result<Option<(Self, String)>, LoaderError> {
+        let config: Value = match tokenizer_config {
+            Some(text) => serde_json::from_str(text)?,
+            None => Value::None,
+        };
+        let named = config.get("chat_template");
+        // A list holds a template by name for each use.
+        let by_name = |wanted: &str| {
+            let list = named.and_then(Value::as_list).unwrap_or_default();
+            list.iter()
+                .find(|entry| entry.get("name").and_then(Value::as_str) == Some(wanted))
+                .and_then(|entry| entry.get("template"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let whole = match jinja_file {
+            Some(text) => Some(text.to_owned()),
+            None => named
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| by_name("default"))
+                .or_else(|| fallback_template.map(str::to_owned)),
+        };
+        let Some(source) = whole else {
+            return Ok(None);
+        };
+        let mut template = Self::parse(&source)?.with_tokens(special_tokens(&config));
+        if jinja_file.is_none() {
+            if let Some(tool_source) = by_name("tool_use") {
+                template.with_tools = Some(Arc::new(parse::parse(&tool_source)?));
+            }
+        }
+        Ok(Some((template, source)))
+    }
+
     /// The template of the model in `dir`: `chat_template.jinja`, else the
     /// `chat_template` of `tokenizer_config.json`, with the special tokens that
     /// file names. `None` when the model has none.
@@ -103,35 +149,12 @@ impl ChatTemplate {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(LoaderError::Io(e)),
         };
-        let config: Value = match read("tokenizer_config.json")? {
-            Some(text) => serde_json::from_str(&text)?,
-            None => Value::None,
-        };
-        let named = config.get("chat_template");
-        // A list holds a template by name for each use.
-        let by_name = |wanted: &str| {
-            let list = named.and_then(Value::as_list).unwrap_or_default();
-            list.iter()
-                .find(|entry| entry.get("name").and_then(Value::as_str) == Some(wanted))
-                .and_then(|entry| entry.get("template"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        };
-        let whole = match read("chat_template.jinja")? {
-            Some(text) => Some(text),
-            None => named
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| by_name("default")),
-        };
-        let Some(source) = whole else {
-            return Ok(None);
-        };
-        let mut template = Self::parse(&source)?.with_tokens(special_tokens(&config));
-        if let Some(source) = by_name("tool_use") {
-            template.with_tools = Some(Arc::new(parse::parse(&source)?));
-        }
-        Ok(Some(template))
+        let jinja_file = read("chat_template.jinja")?;
+        let tokenizer_config = read("tokenizer_config.json")?;
+        Ok(
+            Self::from_texts(jinja_file.as_deref(), tokenizer_config.as_deref(), None)?
+                .map(|(t, _)| t),
+        )
     }
 
     /// The prompt for `messages`, a list of objects with a `role` and a
@@ -179,6 +202,120 @@ impl ChatTemplate {
         ]);
         variables.extend(self.tokens.iter().cloned());
         run(body, &variables, now)
+    }
+
+    /// Whether any expression in the compiled template names the exact role
+    /// literal `"developer"` (ignoring plain text and comments).
+    pub(crate) fn handles_developer_role(&self) -> bool {
+        let matches =
+            |expr: &Expr| matches!(expr, Expr::Const(Value::Str(s)) if &**s == "developer");
+        any_expr_in_stmts(&self.body, &matches)
+            || self
+                .with_tools
+                .as_deref()
+                .is_some_and(|body| any_expr_in_stmts(body, &matches))
+    }
+
+    /// Whether any expression in the compiled template references `eos_token`.
+    pub(crate) fn uses_eos_token(&self) -> bool {
+        let matches = |expr: &Expr| matches!(expr, Expr::Name(n) if &**n == "eos_token");
+        any_expr_in_stmts(&self.body, &matches)
+            || self
+                .with_tools
+                .as_deref()
+                .is_some_and(|body| any_expr_in_stmts(body, &matches))
+    }
+
+    /// The string value of a special token loaded from `tokenizer_config.json`,
+    /// such as `"eos_token"`.
+    pub(crate) fn token_value(&self, name: &str) -> Option<&str> {
+        self.tokens
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| v.as_str())
+    }
+}
+
+fn any_expr_in_stmts(stmts: &[Stmt], pred: &impl Fn(&Expr) -> bool) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Text(_) | Stmt::Break | Stmt::Continue => false,
+        Stmt::Print(expr) | Stmt::Set(_, expr) => any_expr(expr, pred),
+        Stmt::If(branches, otherwise) => {
+            branches
+                .iter()
+                .any(|(test, body)| any_expr(test, pred) || any_expr_in_stmts(body, pred))
+                || any_expr_in_stmts(otherwise, pred)
+        }
+        Stmt::For {
+            items,
+            filter,
+            body,
+            otherwise,
+            ..
+        } => {
+            any_expr(items, pred)
+                || filter.as_ref().is_some_and(|f| any_expr(f, pred))
+                || any_expr_in_stmts(body, pred)
+                || any_expr_in_stmts(otherwise, pred)
+        }
+        Stmt::SetBlock(_, filter, body) => {
+            filter.as_ref().is_some_and(|f| any_expr(f, pred)) || any_expr_in_stmts(body, pred)
+        }
+        Stmt::FilterBlock(filter, body) => any_expr(filter, pred) || any_expr_in_stmts(body, pred),
+        Stmt::With(sets, body) => {
+            sets.iter().any(|(_, expr)| any_expr(expr, pred)) || any_expr_in_stmts(body, pred)
+        }
+        Stmt::Macro(m) => {
+            m.params
+                .iter()
+                .any(|(_, default)| default.as_ref().is_some_and(|e| any_expr(e, pred)))
+                || any_expr_in_stmts(&m.body, pred)
+        }
+    })
+}
+
+fn any_expr_in_args(args: &Args, pred: &impl Fn(&Expr) -> bool) -> bool {
+    args.positional.iter().any(|e| any_expr(e, pred))
+        || args.named.iter().any(|(_, e)| any_expr(e, pred))
+}
+
+fn any_expr(expr: &Expr, pred: &impl Fn(&Expr) -> bool) -> bool {
+    if pred(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Const(_) | Expr::Name(_) => false,
+        Expr::List(items) | Expr::Tuple(items) => items.iter().any(|e| any_expr(e, pred)),
+        Expr::Dict(pairs) => pairs
+            .iter()
+            .any(|(k, v)| any_expr(k, pred) || any_expr(v, pred)),
+        Expr::Attr(base, _) | Expr::Not(base) | Expr::Neg(base) | Expr::Plus(base) => {
+            any_expr(base, pred)
+        }
+        Expr::Item(a, b) | Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+            any_expr(a, pred) || any_expr(b, pred)
+        }
+        Expr::Slice(base, parts) => {
+            any_expr(base, pred)
+                || parts
+                    .iter()
+                    .any(|p| p.as_deref().is_some_and(|e| any_expr(e, pred)))
+        }
+        Expr::Call(callee, args) => any_expr(callee, pred) || any_expr_in_args(args, pred),
+        Expr::Filter(inner, _, args) => {
+            inner.as_deref().is_some_and(|e| any_expr(e, pred)) || any_expr_in_args(args, pred)
+        }
+        Expr::Test(value, _, args) => {
+            any_expr(value, pred) || args.iter().any(|e| any_expr(e, pred))
+        }
+        Expr::If(then, test, otherwise) => {
+            any_expr(then, pred)
+                || any_expr(test, pred)
+                || otherwise.as_deref().is_some_and(|e| any_expr(e, pred))
+        }
+        Expr::Compare(first, rest) => {
+            any_expr(first, pred) || rest.iter().any(|(_, e)| any_expr(e, pred))
+        }
     }
 }
 
