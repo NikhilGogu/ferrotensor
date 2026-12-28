@@ -15,7 +15,7 @@
 use crate::checkpoint::LoraCheckpoint;
 use crate::peft::transpose;
 use ferrotensor_graph::lfm::llama_name_from_legacy;
-use ferrotensor_loader::{ChatTemplate, Tokenizer, WeightsContext};
+use ferrotensor_loader::{ChatTemplate, WeightsContext};
 use safetensors::tensor::TensorInfo;
 use safetensors::Dtype;
 use std::collections::HashMap;
@@ -60,38 +60,59 @@ pub fn validate_config_model_type(
     }
 }
 
-/// Returns the Jinja chat template that should replace or supply the base
-/// model's template when `adapter` records a chat template used in training.
+/// Returns the Jinja chat template to supply when the base model has no chat
+/// template of its own and `adapter` records a built-in template used in
+/// training.
 ///
-/// Returns `Some(jinja)` when the adapter names a built-in training template
-/// and either the base model has no chat template (`!base_has_template`) or
-/// the base tokenizer does not detect that same template (for example a base
-/// model whose `tokenizer_config.json` carries a different template from the
-/// ChatML fallback used in training).
+/// When `base_has_template` is `true`, returns `None` so an existing base
+/// template is preserved unchanged.
 pub(crate) fn resolve_training_chat_template(
-    model_dir: &Path,
     adapter: Option<&LoraCheckpoint>,
     base_has_template: bool,
 ) -> Option<&'static str> {
-    let trained = adapter
+    if base_has_template {
+        return None;
+    }
+    adapter
         .and_then(|a| a.metadata.as_ref())
         .and_then(|m| m.chat_template.as_deref())
-        .and_then(ChatTemplate::from_slug)?;
-    if !base_has_template {
-        return Some(trained.jinja());
-    }
-    let detected = Tokenizer::from_file(model_dir.join("tokenizer.json"))
-        .ok()
-        .and_then(|t| t.chat_template());
-    (detected != Some(trained)).then_some(trained.jinja())
+        .and_then(ChatTemplate::from_slug)
+        .map(ChatTemplate::jinja)
 }
 
-fn base_dir_has_chat_template(model_dir: &Path) -> bool {
-    if std::fs::read_to_string(model_dir.join("chat_template.jinja"))
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return true;
+fn value_has_chat_template(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(items) => !items.is_empty(),
+        serde_json::Value::Object(map) => !map.is_empty(),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            false
+        }
+    }
+}
+
+pub(crate) fn base_dir_has_chat_template(model_dir: &Path) -> bool {
+    if let Ok(bytes) = std::fs::read(model_dir.join("chat_template.jinja")) {
+        let has_content = match std::str::from_utf8(&bytes) {
+            Ok(s) => !s.trim().is_empty(),
+            Err(_) => !bytes.is_empty(),
+        };
+        if has_content {
+            return true;
+        }
+    }
+    if let Ok(bytes) = std::fs::read(model_dir.join("chat_template.json")) {
+        if !bytes.iter().all(u8::is_ascii_whitespace) {
+            let has_template = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(v) => v
+                    .get("chat_template")
+                    .map_or_else(|| value_has_chat_template(&v), value_has_chat_template),
+                Err(_) => true,
+            };
+            if has_template {
+                return true;
+            }
+        }
     }
     let cfg_path = model_dir.join("tokenizer_config.json");
     let Ok(text) = std::fs::read_to_string(&cfg_path) else {
@@ -99,11 +120,7 @@ fn base_dir_has_chat_template(model_dir: &Path) -> bool {
     };
     serde_json::from_str::<serde_json::Value>(&text)
         .ok()
-        .and_then(|v| {
-            v.get("chat_template")
-                .and_then(serde_json::Value::as_str)
-                .map(|s| !s.is_empty())
-        })
+        .and_then(|v| v.get("chat_template").map(value_has_chat_template))
         .unwrap_or(false)
 }
 
@@ -693,8 +710,7 @@ pub fn merge_adapter(
     })?;
 
     let base_has_template = base_dir_has_chat_template(model_dir);
-    let override_jinja =
-        resolve_training_chat_template(model_dir, Some(adapter), base_has_template);
+    let override_jinja = resolve_training_chat_template(Some(adapter), base_has_template);
 
     for name in COPIED_FILES {
         let from = model_dir.join(name);
