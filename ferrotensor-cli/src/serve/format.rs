@@ -195,7 +195,8 @@ impl ChatFormat {
             _ => Style::Plain,
         };
         let knows_developer = template.handles_developer_role();
-        let tools = source.contains("tools") || !matches!(style, Style::Plain);
+        let tools =
+            source.contains("tools") || matches!(style, Style::Muse(_)) || source.contains(CALL.0);
         Self {
             template,
             response_format: source.contains("response_format"),
@@ -225,16 +226,15 @@ impl ChatFormat {
             if body.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
                 return Err(ApiError::invalid("tools is not supported by this model"));
             }
-            if let Some(choice) = body
+            if body
                 .tool_choice
                 .as_ref()
                 .filter(|v| !matches!(v, Value::None))
+                .is_some_and(|choice| choice.as_str() != Some("none"))
             {
-                if choice.as_str() != Some("none") {
-                    return Err(ApiError::invalid(
-                        "tool_choice is not supported by this model",
-                    ));
-                }
+                return Err(ApiError::invalid(
+                    "tool_choice is not supported by this model",
+                ));
             }
         }
         let choice = match &body.tool_choice {
@@ -1089,27 +1089,30 @@ mod tests {
     #[test]
     fn plain_template_without_tools_rejects_tools_and_tool_choice() {
         let chatml = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n";
-        let fmt = format(chatml).0;
+        let think_only = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n<think>\n";
         let user = r#""messages": [{"role": "user", "content": "Hi"}]"#;
-        let err_tools = fmt
-            .prompt(format!(r#"{{{user}, {TOOLS}}}"#).as_bytes())
-            .expect_err("tools must be rejected");
-        assert_eq!(err_tools.status, 400);
-        assert!(err_tools.message.contains("tools"), "{}", err_tools.message);
+        for src in [chatml, think_only] {
+            let fmt = format(src).0;
+            let err_tools = fmt
+                .prompt(format!(r#"{{{user}, {TOOLS}}}"#).as_bytes())
+                .expect_err("tools must be rejected");
+            assert_eq!(err_tools.status, 400);
+            assert!(err_tools.message.contains("tools"), "{}", err_tools.message);
 
-        let err_choice = fmt
-            .prompt(format!(r#"{{{user}, "tool_choice": "auto"}}"#).as_bytes())
-            .expect_err("tool_choice must be rejected");
-        assert_eq!(err_choice.status, 400);
-        assert!(
-            err_choice.message.contains("tool_choice"),
-            "{}",
-            err_choice.message
-        );
+            let err_choice = fmt
+                .prompt(format!(r#"{{{user}, "tool_choice": "auto"}}"#).as_bytes())
+                .expect_err("tool_choice must be rejected");
+            assert_eq!(err_choice.status, 400);
+            assert!(
+                err_choice.message.contains("tool_choice"),
+                "{}",
+                err_choice.message
+            );
 
-        let ok = fmt
-            .prompt(format!(r#"{{{user}, "tools": [], "tool_choice": "none"}}"#).as_bytes())
-            .expect("empty tools and tool_choice none must be allowed");
-        assert!(ok.text.contains("Hi"));
+            let ok = fmt
+                .prompt(format!(r#"{{{user}, "tools": [], "tool_choice": "none"}}"#).as_bytes())
+                .expect("empty tools and tool_choice none must be allowed");
+            assert!(ok.text.contains("Hi"));
+        }
     }
 }
