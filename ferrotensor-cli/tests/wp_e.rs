@@ -388,6 +388,78 @@ fn a_model_that_cannot_be_trained_is_refused_before_its_weights_are_fetched() {
     assert!(error.contains("qwen2"), "{error}");
 }
 
+/// Vocabulary and width of a model whose f16 `lm_head` is one row larger than
+/// `limit` bytes hold. The width grows until the config reader takes the
+/// vocabulary, which it bounds at 2^24.
+fn one_row_over(limit: u64) -> (u64, u64) {
+    let mut width = common::HIDDEN as u64;
+    while limit / (2 * width) + 1 > 1 << 24 {
+        width *= 2;
+    }
+    (limit / (2 * width) + 1, width)
+}
+
+/// Gives the config in `repo` a vocabulary and a width, with heads of the size
+/// the tiny model has.
+fn set_head_size(repo: &Path, vocab: u64, width: u64) {
+    let path = repo.join("config.json");
+    let mut json: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("parse");
+    let heads = width / (common::HIDDEN / common::HEADS) as u64;
+    json["vocab_size"] = json!(vocab);
+    json["hidden_size"] = json!(width);
+    json["num_attention_heads"] = json!(heads);
+    json["num_key_value_heads"] = json!(heads / 2);
+    std::fs::write(&path, json.to_string()).expect("write config");
+}
+
+/// The sizes the next test makes for the GPU it runs on, for the limits that
+/// llvmpipe, an H100 and a virtual Mac report and for others up to 16 GiB: one
+/// row too many, not two, and a config that the program reads.
+#[test]
+fn a_head_one_row_over_the_limit_exists_for_every_gpu() {
+    let hub = Hub::new("wp-e-sizes");
+    let repo = hub.text("repo");
+    for limit in [
+        134_217_728,
+        268_435_456,
+        1_073_741_823,
+        2_147_483_644,
+        3_758_096_384,
+        4_294_967_295,
+        17_179_869_184,
+    ] {
+        let (vocab, width) = one_row_over(limit);
+        assert!(vocab * width * 2 > limit, "{limit}: {vocab} x {width}");
+        assert!(
+            (vocab - 1) * width * 2 <= limit,
+            "{limit}: {vocab} x {width}"
+        );
+        // Half of it is too large in f32 only.
+        let half = vocab / 2 + 1;
+        assert!(
+            half * width * 4 > limit && half * width * 2 <= limit,
+            "{limit}"
+        );
+        for vocab in [vocab, half] {
+            set_head_size(&hub.path("repo"), vocab, width);
+            let args = [
+                "plan",
+                "--model",
+                &repo,
+                "--memory-mib",
+                "100000000",
+                "--json",
+            ];
+            let out = run(&mut hub.command(&args));
+            let stdout = text(&out.stdout);
+            let json: Value = serde_json::from_str(&stdout).expect("plan json");
+            assert_eq!(json["error"], Value::Null, "{limit}: {stdout}");
+            assert!(json["chosen"].is_object(), "{limit}: {stdout}");
+        }
+    }
+}
+
 /// A model whose `lm_head` is larger than what a shader of this GPU can read of
 /// one buffer. Only the config says so: nothing of that size is made.
 #[test]
@@ -401,22 +473,14 @@ fn a_head_that_the_gpu_cannot_bind_is_refused_before_the_weights_are_fetched() {
         .filter(|a| a["selected"] == true)
         .find_map(|a| a["max_storage_buffer_binding_size"].as_u64())
         .expect("the limit of the selected adapter");
-    let config = hub.path("repo/config.json");
-    let mut json: Value =
-        serde_json::from_slice(&std::fs::read(&config).expect("read config")).expect("parse");
-    let mut set_vocab = |vocab: u64| {
-        json["vocab_size"] = json!(vocab);
-        std::fs::write(&config, json.to_string()).expect("write config");
-    };
     let args = ["--json", "--force", "--memory-mib", "100000000"];
-    // Two bytes for each of `vocab` x 32 weights, one row more than fits.
-    let vocab = limit / 64 + 1;
-    set_vocab(vocab);
+    let (vocab, width) = one_row_over(limit);
+    set_head_size(&hub.path("repo"), vocab, width);
     let error = refused(&hub, &mut hub.finetune(&args));
     let sizes = format!(
-        "its lm_head.weight ({vocab} x 32, f16) takes {} bytes, and a shader here reads at most \
-         {limit} bytes of one buffer",
-        vocab * 64
+        "its lm_head.weight ({vocab} x {width}, f16) takes {} bytes, and a shader here reads at \
+         most {limit} bytes of one buffer",
+        vocab * width * 2
     );
     assert!(error.contains(&sizes), "{sizes}\n{error}");
     let plan = |model: &str| {
@@ -449,11 +513,11 @@ fn a_head_that_the_gpu_cannot_bind_is_refused_before_the_weights_are_fetched() {
     // Half of it fits an adapter run and not one that trains the weights
     // themselves, which holds them in f32.
     std::fs::remove_dir_all(hub.path("cache/models--org--tiny")).expect("empty the cache");
-    set_vocab(vocab / 2 + 1);
+    set_head_size(&hub.path("repo"), vocab / 2 + 1, width);
     let mut trains_base = hub.finetune(&args);
     trains_base.args(["--train-modules", "attn"]);
     let error = refused(&hub, &mut trains_base);
-    assert!(error.contains("x 32, f32) takes"), "{error}");
+    assert!(error.contains(&format!("x {width}, f32) takes")), "{error}");
     assert!(
         error.contains("; train an adapter (--train-modules lora), or"),
         "{error}"
