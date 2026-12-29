@@ -378,6 +378,9 @@ fn check(args: &TrainArgs, no_merge: bool) -> Result<Checked> {
     // Training pads each micro-batch to its longest sequence, so the memory
     // follows the data, not --seq-len.
     let lengths = measure_lengths(&args.data, &model)?;
+    if let (Some(rows), Some(lengths)) = (args.hold_out, &lengths) {
+        crate::hold_out::check_enough(lengths.examples(), rows)?;
+    }
     if let Some(path) = &args.eval_data {
         let mut held_out = args.data.clone();
         held_out.data = path.clone();
@@ -564,10 +567,11 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     crate::keep_best::validate(
         train_args.keep_best,
         train_args.patience,
-        train_args.eval_data.is_some(),
+        train_args.eval_data.is_some() || train_args.hold_out.is_some(),
         train_args.eval_every,
         train_args.world_size,
     )?;
+    crate::hold_out::validate(train_args.hold_out, train_args.data.task)?;
     if train_args.data.task == crate::Task::Dpo {
         return Err(unmet(
             "finetune does not plan --task dpo yet: its memory estimate is fitted to SFT \
@@ -631,6 +635,12 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         .as_deref()
         .map(DataFile::read)
         .transpose()?;
+    if train_args.eval_data.is_none() && train_args.hold_out.is_none() {
+        eprintln!(
+            "  every row is trained on and no held-out loss is measured; --hold-out ROWS or \
+             --eval-data FILE does that"
+        );
+    }
     if let Some(why) = &checked.not_merged {
         eprintln!("  no merged model will be written: {why}");
     }

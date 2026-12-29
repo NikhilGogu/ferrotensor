@@ -430,6 +430,11 @@ impl Card<'_> {
         if let Some(file) = self.held_out_data {
             data.push(("Held-out file", code(&file.name)));
             data.push(("SHA-256 of the held-out file", code(&file.sha256)));
+        } else if let Some(rows) = self.used.held_out_examples {
+            data.push((
+                "Held-out rows",
+                format!("{rows} of the training file, spread evenly over it and not trained on"),
+            ));
         }
         table(&mut lines, "Data", &data);
         let settings: Vec<_> = self

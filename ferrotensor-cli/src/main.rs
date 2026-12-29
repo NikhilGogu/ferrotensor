@@ -29,6 +29,7 @@ mod dpo;
 mod export_gguf;
 mod finetune;
 mod fused_optim;
+mod hold_out;
 mod http;
 mod hub_download;
 mod info;
@@ -692,6 +693,11 @@ struct TrainArgs {
     /// --eval-every steps).
     #[arg(long, value_name = "FILE")]
     eval_data: Option<PathBuf>,
+    /// Take this many rows out of --data, spread evenly over the file, do not
+    /// train on them, and use them as --eval-data, all of them. Without this and
+    /// --eval-data every row is trained on and no held-out loss is measured.
+    #[arg(long, value_name = "ROWS", conflicts_with_all = ["eval_data", "eval_samples"])]
+    hold_out: Option<std::num::NonZeroUsize>,
     /// Evaluate on --eval-data every N optimizer steps (0 = start and end only).
     #[arg(long, default_value_t = 0)]
     eval_every: usize,
@@ -3226,10 +3232,14 @@ async fn train_with_options(
     note_model_type: bool,
 ) -> Result<TrainSummary> {
     args.apply_lite();
+    hold_out::validate(args.hold_out, args.data.task)?;
+    if let Some(rows) = args.hold_out {
+        args.eval_samples = rows.get();
+    }
     keep_best::validate(
         args.keep_best,
         args.patience,
-        args.eval_data.is_some(),
+        args.eval_data.is_some() || args.hold_out.is_some(),
         args.eval_every,
         args.world_size,
     )?;
@@ -3358,6 +3368,13 @@ async fn train_with_options(
                 )?)
             }
             None => None,
+        };
+        let (dataset, eval_ds) = match args.hold_out {
+            Some(rows) => {
+                let (rest, held_out) = hold_out::split(&dataset, rows)?;
+                (rest, Some(held_out))
+            }
+            None => (dataset, eval_ds),
         };
         (dataset, Vec::new(), eval_ds, None)
     };

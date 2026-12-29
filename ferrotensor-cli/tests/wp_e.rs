@@ -306,6 +306,20 @@ fn data_that_cannot_be_trained_on_is_refused_before_the_weights_are_fetched() {
         assert!(error.contains(message), "{message}\n{error}");
     }
 
+    for (extra, message) in [
+        (
+            &["--hold-out", "24"][..],
+            "--hold-out 24 leaves nothing to train on: --data has 24 usable rows",
+        ),
+        (
+            &["--hold-out", "2", "--task", "pretrain"][..],
+            "--hold-out takes rows of prompt and response",
+        ),
+    ] {
+        let error = refused(&hub, hub.finetune(&["--json"]).args(extra));
+        assert!(error.contains(message), "{message}\n{error}");
+    }
+
     // The held-out file is read as early as the training file.
     std::fs::write(hub.path("bad.jsonl"), "{}\n").expect("write data");
     let error = refused(
@@ -435,6 +449,66 @@ fn a_disk_without_room_is_refused_before_the_download_and_before_training() {
         !hub.path("outputs").exists(),
         "a refused run made its folder"
     );
+}
+
+/// `--hold-out` trains and measures as the same split does in two files, and
+/// `--data` alone goes on meaning every row.
+#[test]
+#[ignore = "needs a GPU"]
+fn held_out_rows_are_measured_and_not_trained_on() {
+    let hub = Hub::new("wp-e-hold-out");
+    let all = rows(0..24);
+    // The middles of four stretches of six rows.
+    let held = [3, 9, 15, 21];
+    let part = |keep: &dyn Fn(usize) -> bool| -> String {
+        let lines = all.lines().enumerate();
+        lines
+            .filter(|(i, _)| keep(*i))
+            .map(|(_, line)| format!("{line}\n"))
+            .collect()
+    };
+    std::fs::write(hub.path("rest.jsonl"), part(&|i| !held.contains(&i))).expect("write rows");
+    std::fs::write(hub.path("four.jsonl"), part(&|i| held.contains(&i))).expect("write rows");
+    let train = |data: &str, out: &str, extra: &[&str]| {
+        let mut args = vec![
+            "finetune", "--model", "org/tiny", "--data", data, "--out", out,
+        ];
+        args.extend_from_slice(&["--seq-len", "32", "--max-steps", "3", "--log-every", "1"]);
+        args.extend_from_slice(&["--memory-mib", "100000", "--json"]);
+        args.extend_from_slice(extra);
+        let (json, stderr) = json_of(&mut hub.command(&args));
+        let card = std::fs::read_to_string(hub.path(out).join("merged/README.md"));
+        let adapter = std::fs::read(hub.path(out).join("lora_adapters.safetensors"));
+        (
+            json,
+            stderr,
+            card.expect("a card"),
+            adapter.expect("an adapter"),
+        )
+    };
+    let (flag, stderr, card, adapter) = train("rows.jsonl", "flag", &["--hold-out", "4"]);
+    let (files, _, _, same) = train("rest.jsonl", "files", &["--eval-data", "four.jsonl"]);
+    assert!(adapter == same, "another adapter than from two files");
+    for key in ["eval_loss_before", "eval_loss_after"] {
+        assert!(flag[key].is_f64(), "{key} in {flag}");
+        assert_eq!(flag[key], files[key], "{key}");
+    }
+    assert!(!stderr.contains("no held-out loss is measured"), "{stderr}");
+    assert_eq!(card_row(&card, "Training examples"), "20");
+    assert_eq!(card_row(&card, "Held-out examples"), "4");
+    assert_eq!(
+        card_row(&card, "Held-out rows"),
+        "4 of the training file, spread evenly over it and not trained on"
+    );
+
+    let (json, stderr, card, _) = train("rows.jsonl", "all", &[]);
+    assert_eq!(json["eval_loss_before"], Value::Null, "{json}");
+    assert_eq!(card_row(&card, "Training examples"), "24");
+    for when in ["before", "after"] {
+        let row = card_row(&card, &format!("Held-out loss {when} training")).to_string();
+        assert_eq!(row, "not measured");
+    }
+    assert!(stderr.contains("no held-out loss is measured"), "{stderr}");
 }
 
 /// The same rows as JSONL, CSV and a JSON array of the Alpaca form train the
