@@ -644,6 +644,25 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     if let Some(why) = &checked.not_merged {
         eprintln!("  no merged model will be written: {why}");
     }
+    // It belongs to another adapter than the one this run saves. It is not
+    // deleted for a run that writes no other: it may be all that is left of the
+    // earlier one.
+    let old_merged = train_args.out.join(MERGED_DIR);
+    let old_merged = old_merged.join("README.md").is_file().then_some(old_merged);
+    let whose = |old: &Path| {
+        format!(
+            "{} is the model of an earlier run and does not hold the adapter of this one",
+            old.display()
+        )
+    };
+    if let Some(old) = &old_merged {
+        let then = if checked.not_merged.is_none() {
+            "; it is replaced when this one merges"
+        } else {
+            ""
+        };
+        eprintln!("  {}{then}", whose(old));
+    }
     stages.begin("memory settings for this machine");
     let planned = match planned {
         Some(planned) => planned,
@@ -773,6 +792,9 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         }
         _ => {
             crate::print_next(&train.used.next);
+            if let Some(old) = &old_merged {
+                eprintln!("note: {}", whose(old));
+            }
             None
         }
     };

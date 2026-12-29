@@ -4437,6 +4437,12 @@ async fn train_with_options(
             &meta,
             warmup,
             examples,
+            &model_card::Steps {
+                taken: step,
+                skipped: trainer.stall_guard.skipped(),
+                planned: total_steps,
+                stopped_early,
+            },
         ),
         chat,
         next,

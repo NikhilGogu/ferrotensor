@@ -10,15 +10,20 @@
 mod common;
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// The commit every download of the stand-in gives.
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// `hf download ID NAMES... [--revision=R] --cache-dir DIR`, from the folder
-/// STAND_IN_REPO. Every call goes to STAND_IN_LOG.
+/// STAND_IN_REPO. Every call goes to STAND_IN_LOG. Half-way through the file
+/// STAND_IN_DIES_AT it is killed, with the program that called it when
+/// STAND_IN_KILLS is `both`.
 const STAND_IN: &str = r#"#!/bin/sh
 echo "$*" >> "$STAND_IN_LOG"
 [ "$1" = download ] || exit 64
@@ -40,6 +45,12 @@ mkdir -p "$model/blobs" "$model/refs" "$model/snapshots/$commit"
 for name in $names; do
   [ -f "$STAND_IN_REPO/$name" ] || continue
   [ -e "$model/snapshots/$commit/$name" ] && continue
+  if [ "$name" = "$STAND_IN_DIES_AT" ]; then
+    size=$(wc -c < "$STAND_IN_REPO/$name")
+    head -c $((size / 2)) "$STAND_IN_REPO/$name" > "$model/blobs/$name.incomplete"
+    [ "$STAND_IN_KILLS" = both ] && kill -9 $PPID
+    kill -9 $$
+  fi
   cp "$STAND_IN_REPO/$name" "$model/blobs/$name.incomplete" || exit 1
   mv "$model/blobs/$name.incomplete" "$model/blobs/$name"
   ln -s "../../blobs/$name" "$model/snapshots/$commit/$name"
@@ -126,6 +137,39 @@ impl Hub {
             Err(_) => Vec::new(),
         }
     }
+}
+
+const SHARDS: [&str; 2] = [
+    "model-00001-of-00002.safetensors",
+    "model-00002-of-00002.safetensors",
+];
+
+/// Splits the weights in `repo` into two files with an index, as the hub has
+/// large models.
+fn shard(repo: &Path) {
+    let whole = repo.join("model.safetensors");
+    let bytes = std::fs::read(&whole).expect("read weights");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
+    let mut names: Vec<String> = tensors.names().into_iter().cloned().collect();
+    names.sort();
+    let mut map = serde_json::Map::new();
+    let mut total = 0;
+    for (file, part) in SHARDS.iter().zip(names.chunks(names.len().div_ceil(2))) {
+        let views: HashMap<String, _> = part
+            .iter()
+            .map(|name| (name.clone(), tensors.tensor(name).expect("a tensor")))
+            .collect();
+        total += views.values().map(|v| v.data().len()).sum::<usize>();
+        for name in part {
+            map.insert(name.clone(), json!(file));
+        }
+        let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+        std::fs::write(repo.join(file), data).expect("write shard");
+    }
+    let index = json!({"metadata": {"total_size": total}, "weight_map": map});
+    std::fs::write(repo.join("model.safetensors.index.json"), index.to_string())
+        .expect("write index");
+    std::fs::remove_file(whole).expect("remove the whole file");
 }
 
 /// Prompt and response rows in the words of the tiny tokenizer.
@@ -707,7 +751,7 @@ fn one_command_downloads_trains_merges_and_writes_the_card() {
         ),
         ("Task", "sft"),
         ("Training examples", "24"),
-        ("Optimizer steps", "6 of 6 planned"),
+        ("Optimizer steps", "6 taken of 6 planned"),
         ("Batch size", &json["chosen"]["batch_size"].to_string()),
         ("Gradient accumulation", &json["grad_accum"].to_string()),
         ("Sequence length", "32 tokens at most"),
@@ -774,6 +818,23 @@ fn one_command_downloads_trains_merges_and_writes_the_card() {
         "the adapter changed nothing: {base}, {both}"
     );
 
+    // Without a merge the old model stays, and the run says whose it is, at the
+    // start and as the last thing.
+    let mut unmerged = args[..args.len() - 1].to_vec();
+    unmerged.push("--no-merge");
+    let out = run(&mut hub.finetune(&unmerged));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let old = "run/merged is the model of an earlier run";
+    assert_eq!(stderr.matches(old).count(), 2, "{stderr}");
+    assert!(
+        stderr
+            .trim_end()
+            .ends_with("does not hold the adapter of this one"),
+        "{stderr}"
+    );
+    assert_eq!(eval(&["--model", "run/merged"]), merged);
+
     // Again, into the same folder: nothing is downloaded, and the merged
     // model is replaced.
     let calls = hub.calls();
@@ -786,6 +847,229 @@ fn one_command_downloads_trains_merges_and_writes_the_card() {
         "{stderr}"
     );
     assert!(!stderr.contains("ferrotensor merge"), "{stderr}");
+    assert!(stderr.contains(old), "{stderr}");
+    assert!(
+        stderr.contains("is replaced when this one merges"),
+        "{stderr}"
+    );
     assert_eq!(hub.calls(), calls, "the second run called hf");
     assert_eq!(eval(&["--model", "run/merged"]), merged);
+}
+
+/// `hf` killed in the middle of the second shard, alone and together with the
+/// command: the half file is taken for nothing, and the next run fetches just
+/// what is missing.
+#[test]
+fn a_killed_download_is_finished_by_the_next_run() {
+    for kills in ["hf", "both"] {
+        let hub = Hub::new("wp-e-kill-download");
+        shard(&hub.path("repo"));
+        let command = || {
+            let mut command = hub.finetune(&["--memory-mib", "100000"]);
+            command.env("WGPU_BACKEND", "dx12");
+            command
+        };
+        let out = run(command()
+            .env("STAND_IN_DIES_AT", SHARDS[1])
+            .env("STAND_IN_KILLS", kills));
+        let stderr = text(&out.stderr);
+        if kills == "both" {
+            assert_eq!(out.status.signal(), Some(9), "{stderr}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("run this command again"), "{stderr}");
+        }
+        assert!(!stderr.contains("[2/6] check"), "{stderr}");
+        let snapshot = hub.snapshot();
+        assert!(snapshot.join(SHARDS[0]).is_file());
+        assert!(!snapshot.join(SHARDS[1]).exists());
+
+        let out = run(&mut command());
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("[4/6] train"), "{stderr}");
+        let calls = hub.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        let weights = calls[2].split(" --revision").next();
+        assert_eq!(
+            weights,
+            Some(format!("download org/tiny config.json {}", SHARDS[1]).as_str())
+        );
+        for name in names(&snapshot) {
+            assert!(
+                std::fs::read(snapshot.join(&name)).expect("read")
+                    == std::fs::read(hub.path("repo").join(&name)).expect("read"),
+                "{name} differs from the repository"
+            );
+        }
+    }
+}
+
+/// A weights file that has its name but not its length, as an interrupted copy
+/// of a cache leaves it.
+#[test]
+fn a_weights_file_cut_short_is_refused_by_name() {
+    let hub = Hub::new("wp-e-cut");
+    let command = |extra: &[&str]| {
+        let mut command = hub.finetune(&["--memory-mib", "100000"]);
+        command.args(extra).env("WGPU_BACKEND", "dx12");
+        command
+    };
+    assert!(text(&run(&mut command(&[])).stderr).contains("[4/6] train"));
+    let weights = hub.snapshot().join("model.safetensors");
+    let whole = std::fs::read(&weights).expect("read weights");
+    for keep in [4, 100, whole.len() - 1] {
+        std::fs::write(&weights, &whole[..keep]).expect("cut the file");
+        let out = run(&mut command(&["--json"]));
+        let stdout = text(&out.stdout);
+        assert_eq!(out.status.code(), Some(2), "{stdout}");
+        assert!(
+            stdout.contains("model.safetensors is cut short"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(&format!("it has {keep} of ")), "{stdout}");
+        assert!(!text(&out.stderr).contains("[3/6] plan"));
+    }
+}
+
+/// The arguments of a run into `out` that has all three outputs, long enough
+/// to be stopped.
+fn whole_run(out: &str) -> Vec<String> {
+    [
+        "--out",
+        out,
+        "--max-steps",
+        "60",
+        "--warmup-steps",
+        "2",
+        "--lr",
+        "1e-2",
+        "--memory-mib",
+        "100000",
+        "--hold-out",
+        "4",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn refs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// Adds a tensor of 128 MB that no layer reads and the merge copies, so that
+/// writing the merged weights takes long enough to be interrupted.
+fn add_ballast(weights: &Path) {
+    let bytes = std::fs::read(weights).expect("read weights");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
+    let ballast = vec![0u8; 128 << 20];
+    let mut views: HashMap<String, _> = tensors.tensors().into_iter().collect();
+    let shape = vec![ballast.len() / 4];
+    let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape, &ballast);
+    views.insert("ballast".to_string(), view.expect("tensor view"));
+    let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(weights, data).expect("write weights");
+}
+
+/// Every file a run ends with that a user takes away: the adapter, the merged
+/// model and the card.
+fn outputs(out: &Path) -> Vec<(String, Vec<u8>)> {
+    let merged = names(&out.join("merged"))
+        .into_iter()
+        .map(|name| format!("merged/{name}"));
+    let mut files = vec!["lora_adapters.safetensors".to_string()];
+    files.extend(merged);
+    files
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::read(out.join(&name)).expect("read output");
+            (name, bytes)
+        })
+        .collect()
+}
+
+fn assert_same_outputs(hub: &Hub, whole: &str, parts: &str) {
+    let (whole, parts) = (outputs(&hub.path(whole)), outputs(&hub.path(parts)));
+    let list = |files: &[(String, Vec<u8>)]| -> Vec<String> {
+        files.iter().map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(list(&whole), list(&parts));
+    for ((name, expected), (_, got)) in whole.iter().zip(&parts) {
+        assert!(expected == got, "{name} differs from the run in one go");
+    }
+}
+
+/// Ctrl-C in training, then a run that is killed while it writes the merged
+/// weights, then one to the end: the same adapter, model and card as a run in
+/// one go, and no merged model in between.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_run_stopped_in_training_and_killed_in_the_merge_ends_like_one_run() {
+    let hub = Hub::new("wp-e-kill-merge");
+    add_ballast(&hub.path("repo/model.safetensors"));
+    let out = run(&mut hub.finetune(&refs(&whole_run("whole"))));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+
+    let mut child = hub
+        .finetune(&refs(&whole_run("parts")))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the ferrotensor binary");
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut line = String::new();
+    while !line.starts_with("     5 |") {
+        line.clear();
+        assert!(
+            stderr.read_line(&mut line).expect("read stderr") > 0,
+            "ended"
+        );
+    }
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("send a signal");
+    assert!(status.success());
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).expect("read stderr");
+    assert_eq!(child.wait().expect("wait").code(), Some(130), "{rest}");
+    assert!(!hub.path("parts/merged").exists(), "merged after Ctrl-C");
+
+    // Killed as soon as the merged weights have a file that is being written.
+    let mut resume = whole_run("parts");
+    resume.extend(["--resume", "parts/lora_adapters.safetensors"].map(String::from));
+    let mut child = hub
+        .finetune(&refs(&resume))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the ferrotensor binary");
+    let partial = hub.path("parts/merged.partial");
+    let half_written = || {
+        let entries = std::fs::read_dir(&partial).into_iter().flatten().flatten();
+        let mut names = entries.map(|entry| entry.file_name().to_string_lossy().into_owned());
+        names.any(|name| name.starts_with("model.safetensors.tmp"))
+    };
+    while !half_written() {
+        let ended = child.try_wait().expect("look at the process");
+        assert!(
+            ended.is_none(),
+            "ended before the merge was seen: {ended:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    child.kill().expect("kill it");
+    assert_eq!(child.wait().expect("wait").signal(), Some(9));
+    assert!(
+        half_written(),
+        "the kill came after the weights were written"
+    );
+    assert!(
+        !hub.path("parts/merged").exists(),
+        "a cut model looks finished"
+    );
+
+    let out = run(&mut hub.finetune(&refs(&resume)));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!hub.path("parts/merged.partial").exists());
+    assert_same_outputs(&hub, "whole", "parts");
 }
