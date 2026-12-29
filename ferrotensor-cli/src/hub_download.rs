@@ -469,13 +469,57 @@ fn read_index(dir: &Path) -> Result<Option<Index>> {
     }))
 }
 
-/// The bytes of the weights as the index of the model in `dir` states them.
+/// The bytes of the weights files that the model in `dir` has; 0 for a folder
+/// that does not exist.
 ///
 /// # Errors
 ///
 /// As [`missing_weights`].
-pub(crate) fn stated_weight_bytes(dir: &Path) -> Result<Option<u64>> {
-    Ok(read_index(dir)?.and_then(|index| index.total_size))
+pub(crate) fn bytes_of_weights(dir: &Path) -> Result<u64> {
+    let mut names = match read_index(dir)? {
+        Some(index) => index.files,
+        None => vec![WEIGHTS_FILE.to_string(), CONSOLIDATED_FILE.to_string()],
+    };
+    names.retain(|name| dir.join(name).is_file());
+    let mut bytes = 0;
+    for path in names.iter().map(|name| dir.join(name)) {
+        bytes += std::fs::metadata(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+            .len();
+    }
+    Ok(bytes)
+}
+
+/// About how many bytes of weights the model in `dir` still lacks: what its
+/// index states, or `parameters` times the size of the type its config names.
+/// `None` when neither tells.
+///
+/// # Errors
+///
+/// As [`missing_weights`], and when `config.json` does not parse.
+pub(crate) fn bytes_to_fetch(dir: &Path, parameters: u64) -> Result<Option<u64>> {
+    let stated = read_index(dir)?.and_then(|index| index.total_size);
+    let all = match stated {
+        Some(bytes) => Some(bytes),
+        None => {
+            let path = dir.join("config.json");
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let config: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| unmet(format!("{}: {e}", path.display())))?;
+            // transformers renamed the key; checkpoints have either.
+            let dtype = ["dtype", "torch_dtype"]
+                .iter()
+                .find_map(|key| config[key].as_str());
+            match dtype {
+                Some("float32") => Some(parameters * 4),
+                Some("float16" | "bfloat16") => Some(parameters * 2),
+                _ => None,
+            }
+        }
+    };
+    let present = bytes_of_weights(dir)?;
+    Ok(all.map(|all| all.saturating_sub(present)))
 }
 
 /// Why `hf` failed, as far as its text tells.

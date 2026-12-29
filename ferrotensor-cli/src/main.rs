@@ -23,6 +23,8 @@ mod chat;
 mod chat_tui;
 mod checkpointing;
 mod classify;
+mod csv_rows;
+mod disk_room;
 mod dpo;
 mod export_gguf;
 mod finetune;
@@ -77,7 +79,7 @@ use ferrotensor_trainer::pissa;
 use ferrotensor_trainer::snapshot::{read_state, CheckpointTarget};
 use ferrotensor_trainer::{
     build_sft_example, default_head_memory_limit, supervised_head_loss, DataLoader, Dataset,
-    FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
+    FileGradSyncConfig, GradScaler, PreferencePair, SftRow, TextDataset, Trainer, SFT_ROW_SHAPE,
 };
 use model_id::{open_model, resolve_model};
 use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
@@ -1845,9 +1847,10 @@ fn load_dataset_with_family(
     let seq = args.seq_len;
     let ds = match (args.task, ext.as_str()) {
         (Task::Sft, "json") => load_json_sft(path, tokenizer, chat, seq)?,
+        (Task::Sft, "csv") => csv_rows::load(path, tokenizer, chat, seq)?,
         (Task::Sft, "txt" | "bin") => {
             return Err(unmet(
-                "SFT expects .json/.jsonl with {\"prompt\", \"response\"}; use --task pretrain for .txt/.bin",
+                "SFT expects .jsonl, .json or .csv with prompt and response; use --task pretrain for .txt/.bin",
             ))
         }
         (Task::Sft, _) => {
@@ -1923,30 +1926,19 @@ fn load_json_sft(
     chat: bool,
     seq: usize,
 ) -> Result<TextDataset> {
-    #[derive(serde::Deserialize)]
-    struct Sample {
-        prompt: String,
-        response: String,
-        #[serde(default)]
-        system: Option<String>,
-    }
     let content = fs::read_to_string(path)?;
-    let samples: Vec<Sample> = serde_json::from_str(&content).map_err(|e| {
+    let rows: Vec<SftRow> = serde_json::from_str(&content).map_err(|e| {
         unmet(format!(
-            "{}: expected a JSON array of {{\"prompt\", \"response\"}} objects: {e}",
+            "{}: expected a JSON array of {SFT_ROW_SHAPE} objects: {e}",
             path.display()
         ))
     })?;
     let mut ds = TextDataset::new();
-    for s in samples {
-        if let Some(ex) = build_sft_example(
-            tokenizer,
-            &s.prompt,
-            &s.response,
-            s.system.as_deref(),
-            chat,
-            seq,
-        )? {
+    for row in rows {
+        let system = row.system.as_deref();
+        if let Some(ex) =
+            build_sft_example(tokenizer, &row.prompt, &row.response, system, chat, seq)?
+        {
             ds.add_example(ex);
         }
     }
