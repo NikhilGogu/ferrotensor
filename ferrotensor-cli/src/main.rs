@@ -1245,7 +1245,17 @@ pub(crate) async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<
 /// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
 /// full-screen chat owns the terminal.
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
-    load_base_opts(args, timing, quiet, !quiet).await
+    let base = load_base_opts(args, timing, quiet, !quiet).await?;
+    // wgpu panics at the first token otherwise.
+    let limits = base.ctx.device.limits();
+    finetune::check_frozen_binding(args, &base.config, limits.max_storage_buffer_binding_size)?;
+    Ok(base)
+}
+
+/// [`load_base`] for a classifier, which never multiplies by `lm_head` and so
+/// runs where that weight is too large to bind.
+pub(crate) async fn load_classifier_base(args: &ModelArgs) -> Result<Loaded> {
+    load_base_opts(args, KernelTiming::Off, false, true).await
 }
 
 /// [`load_base_with`], with separate control over the omitted-`model_type`
@@ -4426,6 +4436,7 @@ async fn train_with_options(
     };
     let used = model_card::RunUsed {
         gpu: base.ctx.adapter_info(),
+        examples,
         held_out_examples: match (&eval_ds, &eval_pairs) {
             (Some(ds), _) => Some(ds.len()),
             (None, Some(pairs)) => Some(pairs.len()),

@@ -429,6 +429,22 @@ fn a_head_that_the_gpu_cannot_bind_is_refused_before_the_weights_are_fetched() {
     assert_eq!(planned["fits"], false, "{planned}");
     let note = planned["notes"][0].as_str().expect("a note");
     assert!(note.contains(&sizes), "{note}");
+    // What decodes stops at the same place, where wgpu would panic.
+    let (repo, rows) = (hub.text("repo"), hub.text("rows.jsonl"));
+    for command in [
+        &["generate", "--raw", "--prompt", "w5"][..],
+        &["chat"][..],
+        &["eval", "--data", &rows][..],
+        &["serve", "--port", "0"][..],
+    ] {
+        let out = run(hub
+            .command(command)
+            .args(["--model", &repo])
+            .stdin(Stdio::null()));
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{command:?}: {stderr}");
+        assert!(stderr.contains(&sizes), "{command:?}: {stderr}");
+    }
 
     // Half of it fits an adapter run and not one that trains the weights
     // themselves, which holds them in f32.
@@ -438,6 +454,10 @@ fn a_head_that_the_gpu_cannot_bind_is_refused_before_the_weights_are_fetched() {
     trains_base.args(["--train-modules", "attn"]);
     let error = refused(&hub, &mut trains_base);
     assert!(error.contains("x 32, f32) takes"), "{error}");
+    assert!(
+        error.contains("; train an adapter (--train-modules lora), or"),
+        "{error}"
+    );
     let out = run(&mut hub.finetune(&args));
     let stderr = text(&out.stderr);
     assert!(stderr.contains("[4/6] train"), "{stderr}");
@@ -493,6 +513,26 @@ fn a_disk_without_room_is_refused_before_the_download_and_before_training() {
         !hub.path("outputs").exists(),
         "a refused run made its folder"
     );
+    // The merged model of an earlier run is deleted first, so its room counts:
+    // what is left to find is the 1 MiB of the adapter.
+    let old = hub.path("outputs/run/merged");
+    std::fs::create_dir_all(&old).expect("create folder");
+    std::fs::write(old.join("README.md"), "---\ntags:\n- ferrotensor\n---\n").expect("write card");
+    let weights = hub.path("repo/model.safetensors");
+    std::fs::copy(weights, old.join("model.safetensors")).expect("copy weights");
+    for (kib, enough) in [("1023", false), ("1024", true)] {
+        let out = run(&mut with_free(kib, &[]));
+        let stderr = text(&out.stderr);
+        assert_eq!(stderr.contains("train: into"), enough, "{kib}: {stderr}");
+    }
+    assert!(old.join("model.safetensors").is_file(), "deleted too early");
+    // A folder that somebody else filled is not touched.
+    std::fs::write(old.join("README.md"), "# mine\n").expect("write card");
+    let out = run(&mut with_free("9999", &[]));
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    let message = "holds files that finetune did not write";
+    assert!(stdout.contains(message), "{stdout}");
 }
 
 /// `--hold-out` trains and measures as the same split does in two files, and
@@ -538,6 +578,7 @@ fn held_out_rows_are_measured_and_not_trained_on() {
         assert_eq!(flag[key], files[key], "{key}");
     }
     assert!(!stderr.contains("no held-out loss is measured"), "{stderr}");
+    assert!(!stderr.contains("was not measured"), "{stderr}");
     assert_eq!(card_row(&card, "Training examples"), "20");
     assert_eq!(card_row(&card, "Held-out examples"), "4");
     assert_eq!(
@@ -553,6 +594,9 @@ fn held_out_rows_are_measured_and_not_trained_on() {
         assert_eq!(row, "not measured");
     }
     assert!(stderr.contains("no held-out loss is measured"), "{stderr}");
+    let advice = "note: how well the model does on rows it has not seen was not measured; with \
+                  --hold-out 2 the same command";
+    assert!(stderr.contains(advice), "{stderr}");
 }
 
 /// The same rows as JSONL, CSV and a JSON array of the Alpaca form train the

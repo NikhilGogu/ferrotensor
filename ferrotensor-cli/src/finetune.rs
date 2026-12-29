@@ -435,21 +435,41 @@ fn shortfall(planned: &TrainingPlan) -> String {
     )
 }
 
-/// Checks that the GPU can bind the largest weight of the run, `limit` being the
-/// most bytes of one buffer that its shaders read.
+/// Checks that the GPU can bind the largest weight of the training run, `limit`
+/// being the most bytes of one buffer that its shaders read.
 ///
 /// # Errors
 ///
 /// Exit code 2 when it cannot; wgpu would panic at the first step.
 pub(crate) fn check_binding(args: &TrainArgs, config: &Lfm2Config, limit: u64) -> Result<()> {
+    if args.train_modules.eq_ignore_ascii_case("lora") {
+        return check_frozen_binding(&args.model, config, limit);
+    }
     // A run that trains base weights holds all of them in f32.
-    let precision = if args.train_modules.eq_ignore_ascii_case("lora") {
-        weights_precision(&args.model).0
-    } else {
-        Precision::F32
-    };
-    let shape = ModelShape::from_config(args.model.model.display().to_string(), config);
-    match plan::too_large_to_bind(&shape, precision, limit) {
+    let to_f16 = "train an adapter (--train-modules lora)";
+    refuse_too_large(&args.model, config, Precision::F32, limit, to_f16)
+}
+
+/// [`check_binding`] for a model whose weights stay as `model` stores them, as
+/// in decoding.
+pub(crate) fn check_frozen_binding(
+    model: &ModelArgs,
+    config: &Lfm2Config,
+    limit: u64,
+) -> Result<()> {
+    let precision = weights_precision(model).0;
+    refuse_too_large(model, config, precision, limit, "leave out --f32-weights")
+}
+
+fn refuse_too_large(
+    model: &ModelArgs,
+    config: &Lfm2Config,
+    precision: Precision,
+    limit: u64,
+    to_f16: &str,
+) -> Result<()> {
+    let shape = ModelShape::from_config(model.model.display().to_string(), config);
+    match plan::too_large_to_bind(&shape, precision, limit, to_f16) {
         Some(why) => Err(unmet(why)),
         None => Ok(()),
     }
@@ -742,6 +762,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     let json = train_args.json;
     let grad_accum = train_args.grad_accum;
     let model_arg = train_args.model.model.clone();
+    let supervised = train_args.data.task == crate::Task::Sft;
     stages.begin(&format!("into {}", train_args.out.display()));
     let train = pollster::block_on(crate::train_without_family_note(train_args))?;
     let measured_mib = train.measured_peak_mib;
@@ -798,6 +819,15 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
             None
         }
     };
+    if train.used.held_out_examples.is_none() && supervised && train.used.examples > 1 {
+        // A tenth of the rows, and no more than give a steady mean.
+        let rows = (train.used.examples / 10).clamp(1, 200);
+        eprintln!(
+            "note: how well the model does on rows it has not seen was not measured; with \
+             --hold-out {rows} the same command keeps {rows} rows out of the training and measures \
+             the loss on them before and after"
+        );
+    }
     if json {
         crate::print_json(&FinetuneSummary {
             chosen: plan::chosen_json(&chosen_config),

@@ -55,7 +55,9 @@ impl Steps {
 pub(crate) struct RunUsed {
     /// Adapter name and backend.
     pub(crate) gpu: String,
-    /// Examples of the held-out file that were measured; `None` without one.
+    /// Examples the run trained on.
+    pub(crate) examples: usize,
+    /// Held-out examples that were measured; `None` without any.
     pub(crate) held_out_examples: Option<usize>,
     /// The settings, by the name the card gives them.
     pub(crate) settings: Vec<(&'static str, String)>,
